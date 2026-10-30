@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,6 +86,7 @@ struct GptModelInitParams {
 
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
+    std::optional<bool> mtp_draft_update_fixed_width = std::nullopt;
 };
 
 enum GptModelInputIndex : size_t {
@@ -289,6 +291,15 @@ public:
     }
     virtual bool hasMtpTargetHiddenBuffer() const {
         return false;
+    }
+
+    // Some drafts consume global natural-order rows after a query-CP target.
+    virtual bool requiresGlobalMtpPrefillHidden() const {
+        return false;
+    }
+
+    virtual torch::Tensor restoreMtpPrefillHiddenStates(torch::Tensor /*hidden*/, const GptModelInputs& /*inputs*/) {
+        throw std::runtime_error("model cannot restore CP MTP prefill hidden states");
     }
 
     // Optional CP-prefill companion: expose one final pre-hc row per request

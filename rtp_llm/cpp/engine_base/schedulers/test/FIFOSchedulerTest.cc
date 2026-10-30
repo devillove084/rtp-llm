@@ -6346,6 +6346,94 @@ static void runShortAndLongPrefillRounds(SchedulerBase&           scheduler,
     long_stream->update(makeSingleTokenUpdate(104));
 }
 
+TEST_F(FIFOSchedulerTest, testChunkedGroupResumesAfterCacheLoadWithoutMixingLanes) {
+    ChunkSchedulerTestConfig config;
+    config.seq_size_per_block = 2;
+    config.prefill_chunk_size = 8;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.resource_context.enable_memory_cache     = true;
+    env.resource_context.reuse_cache              = true;
+    env.resource_context.enable_device_cache      = false;
+    env.model_config.attn_config.tokens_per_block = config.seq_size_per_block;
+    ASSERT_TRUE(env.init());
+    auto& scheduler    = env.scheduler();
+    auto  load_context = setupPendingCacheLoad(env.cache_manager);
+
+    const auto make_group_stream = [&env](const std::vector<int>& ids, int group_id, int group_size) {
+        auto input                                  = std::make_shared<GenerateInput>();
+        input->input_ids                            = torch::tensor(ids, torch::kInt32);
+        input->generate_config                      = makeTestGenerateConfig(1);
+        input->generate_config->reuse_cache         = true;
+        input->generate_config->enable_memory_cache = true;
+        input->group_id                             = group_id;
+        input->group_size                           = group_size;
+        return std::make_shared<NormalGenerateStream>(
+            input, env.model_config, env.runtime_config, env.resource_context, nullptr);
+    };
+    auto loading = make_group_stream({1, 2, 3, 4, 5, 6}, 41, 3);
+    auto middle  = make_group_stream({7, 8, 9, 10, 11, 12}, 41, 3);
+    auto tail    = make_group_stream({13, 14, 15, 16, 17, 18}, 41, 3);
+    for (const auto& stream : {loading, middle, tail}) {
+        ASSERT_FALSE(stream->hasError());
+        ASSERT_TRUE(stream->chunkedPrefillEnabled());
+    }
+    ASSERT_EQ(scheduler.enqueueGroup({loading, middle, tail}).first, std::vector<bool>({true, true, true}));
+    auto pending = scheduler.schedule();
+    ASSERT_TRUE(pending.ok());
+    ASSERT_TRUE(pending->streams.empty());
+    ASSERT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_EQ(scheduler.loading_cache_group_queue_.size(), 1);
+    EXPECT_FALSE(middle->hasOutput());
+    EXPECT_FALSE(tail->hasOutput());
+
+    auto ordinary   = env.makeStream({21, 22}, 1);
+    auto next_group = make_group_stream({23, 24}, 42, 1);
+    ASSERT_TRUE(scheduler.enqueue(ordinary).ok());
+    ASSERT_EQ(scheduler.enqueueGroup({next_group}).first, std::vector<bool>({true}));
+    ASSERT_TRUE(load_context->settle(true));
+
+    // Each member fits one chunk, but their combined prompt exceeds the batch budget.
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {loading, middle}, {6, 2}));
+    EXPECT_TRUE(scheduler.loading_cache_group_queue_.empty());
+    EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
+    loading->update(makeSingleTokenUpdate(101));
+    middle->update(makeSingleTokenUpdate(102));
+    EXPECT_EQ(middle->seqLength(), 6);
+    EXPECT_EQ(middle->reuseLength(), 2);
+    EXPECT_FALSE(middle->hasOutput());
+    EXPECT_EQ(tail->reuseLength(), 0);
+    EXPECT_EQ(tail->seqLength(), 6);
+    EXPECT_FALSE(tail->hasOutput());
+    EXPECT_EQ(ordinary->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(next_group->getStatus(), StreamState::WAITING);
+
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {middle, tail}, {4, 4}));
+    middle->update(makeSingleTokenUpdate(103));
+    tail->update(makeSingleTokenUpdate(104));
+    EXPECT_EQ(tail->seqLength(), 6);
+    EXPECT_EQ(tail->reuseLength(), 4);
+    EXPECT_FALSE(tail->hasOutput());
+    EXPECT_EQ(ordinary->curBlocksNum(), 0);
+    EXPECT_EQ(next_group->curBlocksNum(), 0);
+
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {tail}, {2}));
+    EXPECT_TRUE(scheduler.loading_cache_group_queue_.empty());
+    EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
+    EXPECT_EQ(ordinary->getStatus(), StreamState::WAITING);
+    EXPECT_EQ(next_group->getStatus(), StreamState::WAITING);
+    tail->update(makeSingleTokenUpdate(105));
+    for (const auto& stream : {loading, middle, tail}) {
+        EXPECT_FALSE(stream->hasError());
+        EXPECT_TRUE(stream->hasOutput());
+        EXPECT_EQ(stream->seqLength(), 7);
+    }
+
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {ordinary}, {2}));
+    EXPECT_EQ(next_group->getStatus(), StreamState::WAITING);
+    ordinary->update(makeSingleTokenUpdate(106));
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {next_group}, {2}));
+}
+
 TEST_F(FIFOSchedulerTest, testChunkedPrefillNeverReturnsMixedContextAndDecodeBatch) {
     ChunkSchedulerTestConfig config;
     config.role_type          = RoleType::PDFUSION;

@@ -189,6 +189,7 @@ class BackendRPCServerVisitor:
         self.frontend_recent_cache_key_window = RecentCacheKeyWindow()
         self.pd_route_retry_on_unavailable = self._pd_route_retry_on_unavailable()
         self.request_id_factory: Optional[Callable[[], int]] = None
+        self.validate_return_sequences: Optional[Callable[[int], None]] = None
 
     @staticmethod
     def _pd_route_retry_on_unavailable() -> int:
@@ -1086,6 +1087,8 @@ class BackendRPCServerVisitor:
             )
 
     def _validate_input(self, input: GenerateInput) -> None:
+        if self.validate_return_sequences is not None:
+            self.validate_return_sequences(input.generate_config.num_return_sequences)
         if input.prompt_length <= 0:
             raise FtRuntimeException(
                 ExceptionType.LONG_PROMPT_ERROR,
@@ -1395,19 +1398,23 @@ def create_backend_rpc_server_visitor(
 
     Used by both `FrontendWorker` (historically inline) and `DashScApp` (independent
     process) so they open equivalent channels to the backend without dragging in the
-    tokenizer/pipeline machinery. `model_config` only needs `max_seq_len` and
-    `attn_config.tokens_per_block`; produce it via `ModelFactory.create_model_config`.
+    tokenizer/pipeline machinery. Produce `model_config` via
+    `ModelFactory.create_model_config`.
     """
-    from rtp_llm.config.engine_config import EngineConfig
+    from rtp_llm.config.engine_config import EngineConfig, apply_tp_sharded_prefill_cp
     from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 
     engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
+    apply_tp_sharded_prefill_cp(
+        engine_config.parallelism_config,
+        required=model_config.requires_tp_sharded_prefill_cp,
+    )
     addresses = get_dp_rpc_addresses(py_env_configs)
     vit_separation = None
     if py_env_configs.vit_config:
         vit_separation = py_env_configs.vit_config.vit_separation
 
-    return BackendRPCServerVisitor(
+    visitor = BackendRPCServerVisitor(
         max_seq_len=model_config.max_seq_len,
         seq_size_per_block=model_config.attn_config.tokens_per_block,
         pd_sep_config=engine_config.pd_sep_config,
@@ -1418,8 +1425,9 @@ def create_backend_rpc_server_visitor(
         server_config=py_env_configs.server_config,
         master_config=py_env_configs.master_config,
         parallelism_config=engine_config.parallelism_config,
-        prefill_cp_config=py_env_configs.prefill_cp_config,
         source_role=source_role,
         mm_model_config=getattr(model_config, "mm_model_config", None),
         model_config=model_config,
     )
+    visitor.validate_return_sequences = model_config.validate_return_sequences
+    return visitor
