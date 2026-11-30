@@ -883,13 +883,13 @@ def _load_capture_context(return_module=False):
 
 
 class CaptureContextForwardModel(CacheStoreForwardModel):
-    def __init__(self, hidden_size=1, failure_stage="", error=None):
+    def __init__(self, hidden_size=1, failure_stage="", error=None, layer_ids=(0, 1)):
         super().__init__(hidden_size)
         self.failure_stage = failure_stage
         self.error = error if error is not None else RuntimeError(f"injected transient {failure_stage} failure")
         self.layer_hook_calls = 0
         self.capture_errors = []
-        self.capture_context = _load_capture_context().configured([0, 1], self._canonical_layer, self._canonical_final)
+        self.capture_context = _load_capture_context().configured(layer_ids, self._canonical_layer, self._canonical_final)
 
     def _canonical_layer(self, hidden, residual):
         self.layer_hook_calls += 1

@@ -144,6 +144,21 @@ py_test(
 )
 
 py_test(
+    name = "pywrapped_model_cp_capture_test",
+    srcs = [
+        "pywrapped_model_cp_capture_test.py",
+        "pywrapped_model_cache_store_integration_test.py",
+    ],
+    main = "pywrapped_model_cp_capture_test.py",
+    data = pywrapped_model_test_data,
+    deps = pywrapped_model_test_deps + ["//rtp_llm:device"],
+    timeout = "long",
+    env = {"TEST_USING_DEVICE": "CUDA", "GPU_COUNT": "2"},
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "2"},
+    tags = ["RTX_5000_PRO_CU13"],
+)
+
+py_test(
     name = "pywrapped_model_cache_store_integration_test",
     srcs = ["pywrapped_model_cache_store_integration_test.py"],
     data = pywrapped_model_test_data,

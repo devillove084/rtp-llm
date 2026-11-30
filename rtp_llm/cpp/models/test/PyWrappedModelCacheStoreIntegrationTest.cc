@@ -1071,6 +1071,19 @@ Scenario makeScenario(const std::string& name) {
         scenario.parallelism.tp_size = 2;
         return scenario;
     }
+    if (name == "capture_cp_recovery") {
+        auto scenario                                 = makeCaptureScenario(false, true, false);
+        scenario.parallelism.tp_size                  = 2;
+        scenario.parallelism.local_rank               = getDeviceId();
+        scenario.parallelism.tp_rank                  = scenario.parallelism.local_rank;
+        scenario.parallelism.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
+        scenario.inputs.need_all_hidden_states        = true;
+        scenario.inputs.skip_lm_head                  = false;
+        scenario.install_lm_head                      = true;
+        scenario.capture_layer_ids                    = {1, 0};
+        scenario.increment_request_ids_each_forward   = true;
+        return scenario;
+    }
     if (name == "capture_cp_last_hidden") {
         auto scenario                          = makeCaptureScenario(true, true, false);
         scenario.inputs.need_all_logits        = false;
@@ -1475,7 +1488,7 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
         }
         for (size_t i = 0; i < forward_count; ++i) {
             auto forward_inputs = scenario.inputs;
-            if (capture_only_first_forward && i > 0) {
+            if ((capture_only_first_forward && i > 0) || (scenario_name == "capture_cp_recovery" && i == 1)) {
                 forward_inputs.capture_hidden_states = false;
             }
             if (scenario.replace_cp_processor) {
