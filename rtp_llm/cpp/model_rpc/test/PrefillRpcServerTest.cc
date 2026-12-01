@@ -467,6 +467,21 @@ TEST(PDCancelRegistryTest, CancelBeforeAdmissionFencesRepeatedAndLateEnqueue) {
     EXPECT_TRUE(meta->getEngineScheduleInfo(0).running_task_info_list.empty());
 }
 
+TEST(PDCancelRegistryTest, CancellationCannotCertifyCaptureAdmissionRejection) {
+    auto             meta = std::make_shared<RpcServerRuntimeMeta>();
+    PDCancelRegistry registry(meta);
+    const ErrorInfo  peer_reason(ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "peer cleanup");
+    GenerateInputPB request;
+    request.set_request_id(101);
+    PDCancelRegistry::Handle handle;
+    EXPECT_EQ(registry.cancel(101, peer_reason).value(), CANCEL_STATUS_TOMBSTONED);
+    EXPECT_EQ(registry.admit(request, "late", "", currentTimeMs() + 1000, handle).code(), ErrorCode::CANCELLED);
+    request.set_request_id(102);
+    ASSERT_TRUE(registry.admit(request, "active", "", currentTimeMs() + 1000, handle).ok());
+    EXPECT_EQ(registry.cancel(102, peer_reason).value(), CANCEL_STATUS_ACCEPTED);
+    EXPECT_EQ(handle->cancel_reason.code(), ErrorCode::CANCELLED);
+}
+
 TEST(PDCancelRegistryTest, AcceptedCancelRequiresLocalTransferCompletion) {
     auto             meta = std::make_shared<RpcServerRuntimeMeta>();
     PDCancelRegistry registry(meta);

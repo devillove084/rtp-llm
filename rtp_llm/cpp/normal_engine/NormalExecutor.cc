@@ -59,6 +59,18 @@ NormalExecutor::~NormalExecutor() {
     cudaProfilerEnd();
 }
 
+ServingDeviceHealthPtr NormalExecutor::servingDeviceHealth() const {
+    return model_ ? model_->servingDeviceHealth() : nullptr;
+}
+
+HiddenStateCaptureAdmissionResult NormalExecutor::tryReserveHiddenStateCapture(int64_t request_id,
+                                                                               int64_t valid_tokens) {
+    if (!model_) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "hidden-state capture model is unavailable"};
+    }
+    return model_->tryReserveHiddenStateCapture(request_id, valid_tokens);
+}
+
 NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                const std::shared_ptr<KVCacheManager>& cache_manager,
                                bool                                   warm_up,
@@ -186,6 +198,16 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         model_init_params.hidden_state_capture_layer_ids.clear();
     }
     model_init_params.hidden_state_capture_dtype = params.model_config_.hidden_state_capture_dtype;
+    model_init_params.hidden_state_capture_max_inflight_samples =
+        params.model_config_.hidden_state_capture_max_inflight_samples;
+    model_init_params.hidden_state_capture_max_inflight_bytes =
+        params.model_config_.hidden_state_capture_max_inflight_bytes;
+    model_init_params.hidden_state_capture_max_inflight_tokens =
+        params.model_config_.hidden_state_capture_max_inflight_tokens;
+    model_init_params.hidden_state_capture_max_pending_batches =
+        params.model_config_.hidden_state_capture_max_pending_batches;
+    model_init_params.hidden_state_capture_poll_interval_ms =
+        params.model_config_.hidden_state_capture_poll_interval_ms;
 #if USING_CUDA || USING_ROCM
     if (params.hw_kernel_config.enable_cuda_graph && model_init_params.kv_cache_layer_layout.has_value()) {
         const auto& model_cache_config =
@@ -434,18 +456,6 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         executor_collector.eplb_step_latency_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    if (auto capture_error = model_->takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
-        cudaSyncAndCheck();
-        model_->releaseBuffers();
-        for (const auto& stream : streams) {
-            stream->reportError(ErrorCode::EXECUTION_EXCEPTION, *capture_error);
-        }
-        if (profile_step_finish_) {
-            profile_step_finish_();
-        }
-        return absl::OkStatus();
-    }
-
     if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
         && !model_input.skip_lm_head) {
         cache_manager_->finishP2PPublication(model_input.p2p_final_prefill,
@@ -565,6 +575,7 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         if (zero_token_batch) {
             cudaSyncAndCheck();
             result = batch_stream_processor_->dispatchPrefillOnly(stream_groups,
+                                                                  model_output.submitted_capture_request_ids,
                                                                   model_output.generation_prefill_cuda_graph_status);
         } else {
             MergedOutput merge_outputs{std::move(model_output), std::move(sampler_output), std::move(recorded_batch)};

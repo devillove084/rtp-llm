@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
+#include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 
 namespace rtp_llm {
 
@@ -44,6 +45,12 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
             model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
         }
     }
+    model_input_gatherer_config_.enable_hidden_state_capture =
+        !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
+                                          pd_sep_config.role_type,
+                                          warm_up,
+                                          model_config.hidden_state_capture_layer_ids)
+             .empty();
     model_input_gatherer_config_.warm_up                 = warm_up;
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
@@ -59,8 +66,16 @@ absl::Status NormalBatchStreamProcessor::dispatch(const StreamGroups& stream_gro
 }
 
 absl::Status NormalBatchStreamProcessor::dispatchPrefillOnly(
-    const StreamGroups& stream_groups, GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status) const {
+    const StreamGroups& stream_groups,
+    const std::unordered_set<int64_t>& submitted_capture_request_ids,
+    GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status) const {
     for (const auto& stream : stream_groups.allStreams()) {
+        std::optional<ErrorInfo> capture_error;
+        if (stream->generateConfig()->requiresHiddenStateCaptureAdmission()
+            && !submitted_capture_request_ids.count(stream->streamId())) {
+            capture_error.emplace(ErrorCode::EXECUTION_EXCEPTION,
+                                  "required hidden-state capture was not submitted by the target forward");
+        }
         auto empty_token_ids = torch::empty({stream->currentBatchSize(), 0}, torch::kInt32);
         stream->update({empty_token_ids,
                         /*num_new_tokens=*/0,
@@ -75,7 +90,7 @@ absl::Status NormalBatchStreamProcessor::dispatchPrefillOnly(
                         /*update_remote_generate=*/false,
                         /*force_update_info=*/false,
                         /*prompt_logits=*/std::nullopt,
-                        /*error_info=*/std::nullopt,
+                        /*error_info=*/std::move(capture_error),
                         generation_prefill_cuda_graph_status});
     }
     return absl::OkStatus();

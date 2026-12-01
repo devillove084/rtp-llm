@@ -2651,11 +2651,9 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
             input_ids, role, /*chunk_size=*/8, [](GenerateInput&, GenerateConfig& config) {
                 config.max_new_tokens = 0;
             });
-        EXPECT_TRUE(capture_prefill_only->hasError());
-        EXPECT_EQ(capture_prefill_only->statusInfo().code(), ErrorCode::INVALID_PARAMS);
-        EXPECT_EQ(capture_prefill_only->curBlocksNum(), 0);
-        EXPECT_FALSE(capture_prefill_only->chunkedPrefillEnabled());
-        EXPECT_EQ(capture_prefill_only->stopReason(), "chunked prefill incompatible: hidden_state_capture");
+        EXPECT_FALSE(capture_prefill_only->hasError());
+        EXPECT_TRUE(capture_prefill_only->chunkedPrefillEnabled());
+        EXPECT_FALSE(capture_prefill_only->isHiddenStateCaptureCandidate());
     }
 
     auto non_chunked_prefill_only = capture_builder.createChunkedContextStream(

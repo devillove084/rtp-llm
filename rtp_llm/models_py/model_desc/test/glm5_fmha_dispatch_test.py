@@ -198,7 +198,10 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
                 "rtp_llm.models_py.model_desc.glm5.should_enable_glm5_cmp",
                 return_value=False,
             ):
-                output = model(inputs, fmha).hidden_states
+                result = model(inputs, fmha)
+            torch.testing.assert_close(result.hidden_states, final)
+            self.assertIsNone(result.capture_error)
+            output = result.captured_hidden_states
             expected = torch.cat([embedded + 6, embedded + 2, final], dim=-1)
             torch.testing.assert_close(output, expected)
             self.assertEqual(model.norm.calls, step + 1)

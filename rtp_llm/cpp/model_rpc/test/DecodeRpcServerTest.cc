@@ -1095,6 +1095,67 @@ private:
     bool fail_;
 };
 
+TEST(DecodeRpcServerTest, RejectedMakeStreamNeverSubmitsPrefillOrSchedulerWork) {
+    class RejectedEngine: public CompletionEngine {
+    public:
+        RejectedEngine(): CompletionEngine(false, false) {}
+        GenerateStreamPtr makeStream(const std::shared_ptr<GenerateInput>& input) override {
+            rejected = CompletionEngine::makeStream(input);
+            rejected->reportError(ErrorCode::SERVICE_UNHEALTHY, "health changed during prepare");
+            return rejected;
+        }
+        void enqueue(GenerateStreamPtr&) override {
+            ADD_FAILURE() << "Decode submitted a rejected stream";
+        }
+        GenerateStreamPtr rejected;
+    };
+    CompletionPeer peer;  // Only the topology probe is implemented.
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&peer);
+    auto peer_server = builder.BuildAndStart();
+    ASSERT_TRUE(peer_server);
+
+    DecodeRpcServer server;
+    auto engine                   = std::make_shared<RejectedEngine>();
+    server.engine_                = engine;
+    server.meta_                  = std::make_shared<RpcServerRuntimeMeta>();
+    server.cancel_registry_       = std::make_unique<PDCancelRegistry>(server.meta_);
+    server.prefill_server_caller_ = std::make_shared<PrefillServerCaller>();
+    GenerateInputPB input;
+    input.set_request_id(101);
+    input.add_token_ids(1);
+    auto* config = input.mutable_generate_config();
+    config->set_max_new_tokens(3);
+    config->set_num_beams(1);
+    config->set_num_return_sequences(1);
+    config->set_can_use_pd_separation(true);
+    config->set_timeout_ms(5000);
+    auto* address = config->add_role_addrs();
+    address->set_role(RoleAddrPB::PREFILL);
+    address->set_ip("127.0.0.1");
+    address->set_grpc_port(port);
+
+    grpc::ServerContext context;
+    auto status = server.GenerateStreamCall(&context, &input, nullptr);
+    EXPECT_EQ(errorInfoFromGrpcStatus(status).code(), ErrorCode::SERVICE_UNHEALTHY);
+    ASSERT_TRUE(engine->rejected);
+    EXPECT_EQ(engine->rejected->getStatus(), StreamState::FINISHED);
+    engine->rejected.reset();
+
+    BatchGenerateInputPB batch;
+    input.set_request_id(102);
+    *batch.add_inputs() = input;
+    BatchGenerateOutputsPB results;
+    grpc::ServerContext batch_context;
+    ASSERT_TRUE(server.BatchGenerateCall(&batch_context, &batch, &results).ok());
+    ASSERT_EQ(results.results_size(), 1);
+    EXPECT_EQ(results.results(0).error_info().error_code(), ErrorCodePB::SERVICE_UNHEALTHY);
+    ASSERT_TRUE(engine->rejected);
+    EXPECT_EQ(engine->rejected->getStatus(), StreamState::FINISHED);
+}
+
 void checkCompletion(bool commit_before_poll, bool fail) {
     CompletionPeer      peer;
     grpc::ServerBuilder builder;

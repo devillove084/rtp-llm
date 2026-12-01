@@ -461,6 +461,38 @@ TEST_F(RpcHandlerLifecycleTest, PrefillPublishesOneTerminalAfterMultimodalRetrie
     EXPECT_EQ(updated_status.finished_task_list_size(), 0);
 }
 
+TEST_F(RpcHandlerLifecycleTest, UnhealthyPrefillRejectsStreamAndBatchBeforeHandoff) {
+    class UnhealthyEngine: public BatchAdmissionEngine {
+    public:
+        ErrorInfo checkHealth() const override {
+            return {ErrorCode::SERVICE_UNHEALTHY, "device unavailable"};
+        }
+    };
+    auto engine = std::make_shared<UnhealthyEngine>();
+    PrefillRpcServer server;
+    server.engine_          = engine;
+    server.meta_            = std::make_shared<RpcServerRuntimeMeta>();
+    server.cancel_registry_ = std::make_unique<PDCancelRegistry>(server.meta_);
+    auto input              = lifecycleRequest();
+    input.mutable_generate_config()->set_unique_key("unhealthy-prefill");
+    const auto status = server.GenerateStreamCall(nullptr, &input, nullptr);
+    EXPECT_EQ(errorInfoFromGrpcStatus(status).code(), ErrorCode::SERVICE_UNHEALTHY);
+    EXPECT_EQ(engine->stream, nullptr);
+
+    EnqueueBatchRequestPB batch;
+    batch.set_batch_id(kBatchId);
+    *batch.add_dp_slots()->add_requests()->mutable_input() = input;
+    EnqueueBatchResponsePB ack;
+    grpc::ServerContext context;
+    ASSERT_TRUE(server.EnqueueBatch(&context, &batch, &ack).ok());
+    EXPECT_EQ(ack.successes_size(), 0);
+    ASSERT_EQ(ack.errors_size(), 1);
+    EXPECT_EQ(ack.errors(0).request_id(), input.request_id());
+    EXPECT_EQ(ack.errors(0).error_info().error_code(), static_cast<int64_t>(ErrorCode::SERVICE_UNHEALTHY));
+    EXPECT_TRUE(engine->admitted_inputs.empty());
+    EXPECT_TRUE(server.batch_entries_.empty());
+}
+
 TEST_F(RpcHandlerLifecycleTest, ProductionBatchCombinesValidationAndEngineAdmissionResults) {
     auto engine = std::make_shared<BatchAdmissionEngine>();
     auto meta = std::make_shared<RpcServerRuntimeMeta>();

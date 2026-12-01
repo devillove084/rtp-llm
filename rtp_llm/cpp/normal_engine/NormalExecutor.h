@@ -37,6 +37,8 @@ public:
     ModelBase* getModel() {
         return model_.get();
     }
+    ServingDeviceHealthPtr servingDeviceHealth() const override;
+    HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     void         reportMetrics(const StreamGroups&                        stream_groups,
                                RtpLLMExecutorMetricsCollector&            executor_collector,

@@ -35,6 +35,18 @@ class RpcErrorCodeProtoTest(unittest.TestCase):
         self.assertTrue(parsed.enqueued_by_master)
         self.assertEqual(parsed.SerializeToString(), bytes((0x68, 0x01)))
 
+    def test_capture_is_independent_of_existing_public_tags(self):
+        fields = GenerateConfigPB.DESCRIPTOR.fields_by_name
+        self.assertEqual(fields["logits_index"].number, 78)
+        for number, name in ((77, "frontend_metric_streaming"), (82, "capture_hidden_states")):
+            self.assertEqual(fields[name].number, number)
+            self.assertFalse(getattr(GenerateConfigPB(), name))
+            # A single true varint field; the other flag must remain unset.
+            raw = bytes((((number << 3) & 127) | 128, number >> 4, 1))
+            config = GenerateConfigPB.FromString(raw)
+            self.assertEqual([field.name for field, _ in config.ListFields()], [name])
+            self.assertEqual(config.SerializeToString(), raw)
+
     def test_request_level_p2p_writeback_uses_presence_aware_wire_field(self):
         fields = GenerateConfigPB.DESCRIPTOR.fields_by_name
         self.assertEqual(fields["top_logprobs"].number, 79)
@@ -94,6 +106,8 @@ class RpcErrorCodeProtoTest(unittest.TestCase):
         for wire_id, expected in (
             (26, ErrorCodePB.INVALID_PARAMS),
             (27, ErrorCodePB.EXECUTION_EXCEPTION),
+            (28, ErrorCodePB.SERVICE_UNHEALTHY),
+            (29, ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE),
         ):
             with self.subTest(wire_id=wire_id):
                 # These bytes are independent of the generated enum values.

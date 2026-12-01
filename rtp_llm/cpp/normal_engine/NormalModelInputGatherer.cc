@@ -1063,7 +1063,38 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
 
     auto model_input                  = allocateModelInputBuffers(stream_groups);
     model_input.skip_lm_head          = prefill_only;
-    model_input.capture_hidden_states = prefill_only;
+    const bool pure_context  = stream_groups.totalDecodeBatchSize() == 0 && stream_groups.totalContextBatchSize() > 0;
+
+    // Admission is request-level and must be checked before setting the batch
+    // capture bit. PyWrappedModel may only cancel reservations belonging to the
+    // model input it receives; keeping an unadmitted/errored context stream out
+    // here prevents a later side-path failure from cancelling another request's
+    // reservation in the same scheduler batch.
+    const bool all_context_capture_candidates =
+        config_.enable_hidden_state_capture && !config_.warm_up && pure_context && !mixed_execution_modes
+        && !model_input.is_fake_stream
+        && std::all_of(context_streams.begin(), context_streams.end(), [](const auto& stream) {
+               return stream->isHiddenStateCaptureCandidate() && stream->hasHiddenStateCaptureReservation();
+           });
+    // Hidden-state export and response generation are independent. Capture the
+    // complete context forward only when every participating context stream was
+    // admitted; skip_lm_head remains solely responsible for prefill-only responses.
+    model_input.capture_hidden_states = all_context_capture_candidates;
+    if (!model_input.capture_hidden_states) {
+        const auto cancel_capture = [](const auto& streams) {
+            for (const auto& stream : streams) {
+                if (stream->generateConfig()->requiresHiddenStateCaptureAdmission() && !stream->hasError()) {
+                    // Preserve batch geometry and TP collective order, but never report
+                    // successful required prefill when this gather suppresses capture.
+                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION,
+                                        "required hidden-state capture was disabled by the gathered batch");
+                }
+                stream->cancelHiddenStateCapture();
+            }
+        };
+        cancel_capture(context_streams);
+        cancel_capture(decode_streams);
+    }
     if (record_lengths) {
         model_input.record_lengths.emplace();
         model_input.record_lengths->q_tokens.resize(stream_groups.totalModelBatchSize(), -1);

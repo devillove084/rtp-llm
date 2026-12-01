@@ -50,15 +50,19 @@ def select_attention_inputs_for_tag(
         ) from error
 
 
+class LayerCacheTagError(RuntimeError):
+    """The declared cache groups do not identify a valid layer layout."""
+
+
 def get_layer_tags(kv_cache: LayeredKVCache | None, local_layer_idx: int) -> list[str]:
     if kv_cache is None:
         return []
     layer_caches = kv_cache.get_layer_cache_groups(local_layer_idx)
     tags = [str(cache.tag) for cache in layer_caches]
     if not tags or any(not tag for tag in tags):
-        raise RuntimeError(f"local layer {local_layer_idx} has no cache group tag")
+        raise LayerCacheTagError(f"local layer {local_layer_idx} has no cache group tag")
     if len(tags) != len(set(tags)):
-        raise RuntimeError(
+        raise LayerCacheTagError(
             f"local layer {local_layer_idx} has duplicate KV cache tag; tags={tags}"
         )
     return tags

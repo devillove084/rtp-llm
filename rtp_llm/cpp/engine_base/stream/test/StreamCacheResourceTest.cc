@@ -1802,6 +1802,39 @@ TEST_F(StreamCacheResourceTest, testReuseCacheIgnoresPerRequestSwitchWhenConfigu
     ASSERT_FALSE(resource.reuseCache());
 }
 
+TEST_F(StreamCacheResourceTest, PositiveCaptureOverridesDeploymentReuseOnlyWithLiveReservation) {
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        prepareResourceWithCacheConfig(init_config(), {1, 2, 3, 4}, true, role, {}, /*num_return_sequences=*/1);
+        auto& resource = stream_->streamCacheResource();
+        auto& config   = *stream_->generateConfig();
+        resource.resource_context_.enable_device_cache = true;
+        config.max_new_tokens        = 1;
+        config.capture_hidden_states = true;
+        config.reuse_cache           = false;
+
+        // Unconfigured capture and failed admission both reach allocation with no reservation.
+        ASSERT_FALSE(stream_->hasHiddenStateCaptureReservation());
+        resource.resource_context_.ignore_request_cache_switches = false;
+        EXPECT_FALSE(resource.enableCacheLookup());
+        resource.resource_context_.ignore_request_cache_switches = true;
+        EXPECT_TRUE(resource.enableCacheLookup());
+
+        stream_->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
+        ASSERT_TRUE(stream_->hasHiddenStateCaptureReservation());
+        EXPECT_FALSE(resource.enableCacheLookup());
+        stream_->cancelHiddenStateCapture();
+        ASSERT_FALSE(stream_->hasHiddenStateCaptureReservation());
+        EXPECT_TRUE(resource.enableCacheLookup());
+        EXPECT_FALSE(config.reuse_cache);
+
+        config.max_new_tokens        = 0;
+        config.capture_hidden_states = false;
+        config.reuse_cache           = true;
+        EXPECT_FALSE(resource.enableCacheLookup());
+    }
+}
+
 TEST_F(StreamCacheResourceTest, testCacheLookupIgnoresPerRequestTierSwitches) {
     prepareResource(true);
     auto& resource   = stream_->streamCacheResource();

@@ -25,6 +25,7 @@ class KimiK3MtpLocalProjectionTest(unittest.TestCase):
         model.parallelism_config = SimpleNamespace(role_type=role)
         model.config = SimpleNamespace(
             hidden_size=7168,
+            model_type="kimi_k31",
             k3_runtime_config=SimpleNamespace(attn_res_block_size=0),
             attention_projection_quant_config=(
                 Fp8BlockWiseQuantConfig() if dtype == torch.float8_e4m3fn else None
@@ -174,6 +175,96 @@ class KimiK3MtpLocalProjectionTest(unittest.TestCase):
                         # Neither the generic field nor a second Decode formula
                         # may replace the K3 loader's resolved physical capacity.
                         self.assertEqual(ctor.call_args.args[-1], capacity // tp)
+
+    def test_capture_uses_consumer_mixture_without_consuming_deferred_delta(self):
+        from rtp_llm.models_py.modules.kimi_k3.residual import KimiK3AttentionResidual
+
+        model = self._target_model(torch.bfloat16, RoleType.PREFILL, tp_size=1)
+        model.num_blocks = 8
+        model._query_layout = model._outer_layout = None
+        model.layers = nn.ModuleList(nn.Module() for _ in range(93))
+        # 11 -> 12 is a block boundary; 12 -> 13 includes the new anchor.
+        ids = (92, 12, 11)
+        model.config.hidden_state_capture_layer_ids = ids
+        model.norm = nn.LayerNorm(2)
+        model._init_capture_context(model._capture_canonical_layer, model._capture_canonical_final)
+        capture = model.capture_context(True)
+        prefix = torch.tensor([[1024.0, -3.0]], dtype=torch.bfloat16)
+        routed = torch.tensor([[-1024.0, 1.0]], dtype=torch.bfloat16)
+        shared = torch.tensor([[1.0, 0.5]], dtype=torch.bfloat16)
+        anchors = torch.arange(16, dtype=torch.bfloat16).reshape(1, 8, 2)
+        original_prefix, original_anchors = prefix.clone(), anchors.clone()
+        reference = {}
+        for index, count in ((11, 1), (12, 2)):
+            consumer = model.layers[index + 1]
+            consumer.block_size = 12
+            projection = torch.tensor([1., -1.]) if index == 11 else torch.tensor([-1., 1.])
+            consumer.attention_residual = KimiK3AttentionResidual(torch.ones(2), projection, 1e-5)
+            model._capture_layer_output(
+                capture, index, prefix, anchors, mlp_delta=routed, mlp_shared_delta=shared
+            )
+            candidates = torch.cat((anchors[:, :count], (prefix + (routed + shared))[:, None]), dim=1).double()
+            scores = (candidates * projection).sum(-1) / (candidates.square().mean(-1) + 1e-5).sqrt()
+            reference[index] = (scores.softmax(-1)[:, :, None] * candidates).sum(1).bfloat16()
+        torch.testing.assert_close(prefix, original_prefix, rtol=0, atol=0)
+        torch.testing.assert_close(anchors, original_anchors, rtol=0, atol=0)
+        final = torch.tensor([[2.0, -1.0]], dtype=torch.bfloat16)
+        model._capture_layer_output(capture, 92, prefix, anchors)
+        model._capture_layer_output(capture, 92, final)
+        outputs = capture.finalize(final)
+        torch.testing.assert_close(outputs.hidden_states, model.norm(final), rtol=0, atol=0)
+        expected = torch.cat((final, reference[12], reference[11], model.norm(final)), dim=-1)
+        torch.testing.assert_close(outputs.captured_hidden_states, expected, rtol=0, atol=0)
+        self.assertIsNone(outputs.capture_error)
+
+    def test_final_layer_92_capture_does_not_change_native_mtp_output(self):
+        from rtp_llm.models_py.modules.kimi_k3.residual import KimiK3AttentionResidual
+        from rtp_llm.ops import HybridAttentionType
+        from rtp_llm.ops.compute_ops import PyAttentionInputs
+
+        class Layer(nn.Module):
+            layer_type = HybridAttentionType.NONE
+            attention = None
+
+            def __init__(self, index):
+                super().__init__()
+                self.index = index
+
+            def forward(self, hidden, anchors, *args):
+                if self.index % 12 == 0:
+                    anchors[:, self.index // 12].copy_(hidden)
+                return hidden + 1
+
+        model = self._target_model(torch.bfloat16, RoleType.PREFILL, tp_size=1)
+        model.tp_rank = 0
+        model._query_layout = model._outer_layout = model.kv_cache = None
+        model._mtp_prefill_hidden_buffer = None
+        model.num_blocks = 8
+        model.layers = nn.ModuleList(Layer(i) for i in range(93))
+        model.norm = nn.LayerNorm(2)
+        model.final_residual = KimiK3AttentionResidual(torch.ones(2), torch.tensor([1., -1.]), 1e-5)
+        model.config.hidden_state_capture_layer_ids = [92]
+        model._init_capture_context(model._capture_canonical_layer, model._capture_canonical_final)
+        model._embed_inputs = lambda _: torch.tensor([[-1., 2.], [3., -4.]])
+        attn = PyAttentionInputs()
+        attn.is_prefill = True
+        inputs = SimpleNamespace(input_ids=torch.arange(2), attention_inputs=attn, prefill_padding_tokens=0)
+        model._return_mtp_target_hidden = True
+        ordinary = model(inputs, object())
+        self.assertIsNone(ordinary.captured_hidden_states)
+        for native_target in (True, False):
+            model._return_mtp_target_hidden = native_target
+            inputs.capture_hidden_states = True
+            result = model(inputs, object())
+            prenorm, postnorm = result.captured_hidden_states.chunk(2, -1)
+            torch.testing.assert_close(prenorm, ordinary.mtp_target_hidden_states, rtol=0, atol=0)
+            torch.testing.assert_close(postnorm, ordinary.hidden_states, rtol=0, atol=0)
+            torch.testing.assert_close(result.hidden_states, ordinary.hidden_states, rtol=0, atol=0)
+            if native_target:
+                torch.testing.assert_close(result.mtp_target_hidden_states, prenorm, rtol=0, atol=0)
+            else:
+                self.assertIsNone(result.mtp_target_hidden_states)
+            self.assertIsNone(result.capture_error)
 
     def _bf16_mtp_model(self, device="cpu"):
         model = object.__new__(KimiK3MtpModel)

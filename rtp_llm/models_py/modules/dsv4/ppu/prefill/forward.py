@@ -131,7 +131,7 @@ def forward_layers(
     attention_inputs: Any = None,
     prepare_hidden_fn: Optional[Any] = None,
     capture_context: Optional[Any] = None,
-) -> torch.Tensor:
+) -> torch.Tensor | PyModelOutputs:
     """Flat per-layer loop — vLLM-aligned layout.
 
     Shapes:
@@ -492,7 +492,7 @@ def forward_layers(
     # borrow it. No explicit reset needed — the per-layer ``common.workspace``
     # references were cleared by ``clear_prefill_meta_shared_fp8`` above.
     if capture_context is not None and capture_context.enabled:
-        return capture_context.finalize(h).hidden_states
+        return capture_context.finalize(h)
     return h  # [T, dim]
 
 
@@ -639,11 +639,15 @@ def forward_prefill(
             attention_inputs=attn_inputs,
             prepare_hidden_fn=prepare_hidden_fn,
             capture_context=capture_context,
-        )  # [T_total, dim] or [T_total, (num_capture_layers + 1) * dim]
+        )
     finally:
         if temporary_mtp_buffer is not None:
             v4._mtp_hidden_buffer = fixed_mtp_buffer
             v4._mtp_hidden_valid_tokens = fixed_valid_tokens
+    if capture_context is not None and isinstance(hidden, PyModelOutputs):
+        if temporary_mtp_buffer is not None:
+            hidden.mtp_target_hidden_states = temporary_mtp_buffer
+        return hidden
     if temporary_mtp_buffer is not None:
         return PyModelOutputs(hidden, temporary_mtp_buffer)
     return PyModelOutputs(hidden)

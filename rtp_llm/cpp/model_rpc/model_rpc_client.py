@@ -578,7 +578,30 @@ def _validate_prefill_only_response(
     if not input_py.generate_config.is_prefill_only():
         return
 
-    aux_infos = outputs_pb.flatten_output.aux_info
+    output_pb = outputs_pb.flatten_output
+    if output_pb.HasField("output_ids"):
+        # Validate raw tensors before trans_output skips scalar/empty frames.
+        # Reuse normal tensor decoding, including the legacy empty sentinel.
+        violation = None
+        try:
+            token_count = trans_tensor(output_pb.output_ids).numel()
+        except (ValueError, RuntimeError) as error:
+            violation = f"invalid output_ids: {error}"
+        else:
+            if token_count != 0:
+                violation = f"output_ids contains {token_count} tokens"
+        if violation is not None:
+            logger.error(
+                "prefill-only response contract violation: request_id=%s, %s",
+                input_py.request_id,
+                violation,
+            )
+            raise FtRuntimeException(
+                ExceptionType.EXECUTION_EXCEPTION,
+                f"prefill-only request [{input_py.request_id}] received {violation}",
+            )
+
+    aux_infos = output_pb.aux_info
     if not aux_infos:
         return
 
@@ -852,6 +875,7 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.return_all_hidden_states = (
         input_py.generate_config.return_all_hidden_states
     )
+    generate_config_pb.capture_hidden_states = input_py.generate_config.capture_hidden_states
     generate_config_pb.hidden_states_cut_dim = (
         input_py.generate_config.hidden_states_cut_dim
     )
@@ -1632,7 +1656,10 @@ class ModelRpcClient(object):
         code = error.error_code
         if code == 0:
             code = ExceptionType.UNKNOWN_ERROR.value
-        elif 0 < code <= 27:
+        elif code in (ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE, ExceptionType.SERVICE_UNHEALTHY):
+            # Native trailer codes are not RpcErrorPB ordinals.
+            code = ExceptionType.UNKNOWN_ERROR.value
+        elif 0 < code <= ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE:
             names = {
                 "MALLOC_FAILED": "MALLOC_ERROR",
                 "P2P_CONNECTOR_WORKER_READ_CANCELED": "P2P_CONNECTOR_WORKER_READ_CANCELLED",
@@ -1999,9 +2026,19 @@ class ModelRpcClient(object):
                 response_iterator.cancel()
 
     async def batch_generate(
-        self, inputs: list[GenerateInput], *, allow_partial: bool = False
+        self,
+        inputs: list[GenerateInput],
+        *,
+        allow_partial: bool = False,
+        preserve_capture_backpressure: bool = False,
     ) -> list[GenerateOutputs | FtRuntimeException]:
-        """Return results in input order, optionally preserving per-item RPC errors."""
+        """Return results in input order; never replay the native batch.
+
+        allow_partial returns ordinary per-item errors. preserve_capture_backpressure
+        is stricter (even with allow_partial): all inputs must be zero-token capture
+        without cache reuse. Only an explicit per-item pre-publication rejection is
+        returned; every other failure raises without exposing partial results.
+        """
         if not inputs:
             return []
         selected_targets = [self._get_explicit_target(inp) for inp in inputs]
@@ -2089,6 +2126,21 @@ class ModelRpcClient(object):
                 span, item_metadata = start_batch_item_span(inp.request_id, i)
                 item_spans.append(span)
                 input_pb = trans_input(inp)
+                if preserve_capture_backpressure:
+                    config_pb = input_pb.generate_config
+                    if not (
+                        config_pb.max_new_tokens == 0
+                        and config_pb.prefill_only
+                        and config_pb.capture_hidden_states
+                        and not config_pb.reuse_cache
+                    ):
+                        raise FtRuntimeException(
+                            ExceptionType.INVALID_PARAMS,
+                            "preserve_capture_backpressure requires every input to "
+                            "use effective max_new_tokens == 0, "
+                            "capture_hidden_states=True, and reuse_cache=False "
+                            f"(invalid batch item {i})",
+                        )
                 if input_pb.multimodal_inputs:
                     await self._wait_greennet_verdict(inp, input_pb)
                 if selected_roles[i] == RoleType.PREFILL:
@@ -2151,6 +2203,16 @@ class ModelRpcClient(object):
                         if result_pb.HasField("error_info")
                         else result_pb.final_output.error_info
                     )
+                    if preserve_capture_backpressure:
+                        output_id = result_pb.final_output.request_id
+                        if output_id and output_id != inputs[i].request_id:
+                            raise FtRuntimeException(
+                                ExceptionType.EXECUTION_EXCEPTION, f"batch item {i} request_id mismatch"
+                            )
+                        if result_pb.HasField("error_info") and result_pb.HasField("final_output"):
+                            raise FtRuntimeException(
+                                ExceptionType.EXECUTION_EXCEPTION, f"batch item {i} has both output and error"
+                            )
                     if error.error_code or error.error_message:
                         exception_type = _trans_rpc_error_code(error.error_code)
                         error_message = error.error_message or _rpc_error_code_name(error.error_code)
@@ -2162,10 +2224,27 @@ class ModelRpcClient(object):
                             exception_type,
                             f"batch item {i} failed: {self._client_backend_message(exception_type, error_message)}",
                         )
-                        if not allow_partial:
+                        if preserve_capture_backpressure:
+                            if error.error_code != ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE:
+                                raise item_error
+                            if any(
+                                field.name not in ("error_info", "request_id")
+                                for field, _ in result_pb.final_output.ListFields()
+                            ):
+                                raise FtRuntimeException(
+                                    ExceptionType.EXECUTION_EXCEPTION, f"batch item {i} has output alongside rejection"
+                                )
+                        elif not allow_partial:
                             raise item_error
                         results.append(item_error)
                         continue
+                    if preserve_capture_backpressure and (
+                        result_pb.final_output.frontend_metric_only
+                        or not _is_finished_response(result_pb.final_output)
+                    ):
+                        raise FtRuntimeException(
+                            ExceptionType.EXECUTION_EXCEPTION, f"batch item {i} has no terminal capture output"
+                        )
                     conversion_index = i
                     stream_state = StreamState()
                     output = trans_output(

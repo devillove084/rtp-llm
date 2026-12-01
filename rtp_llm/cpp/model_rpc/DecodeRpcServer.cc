@@ -573,6 +573,13 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
             input->request_deadline_is_handoff_only = configured_timeout == 0;
             input->generate_config->timeout_ms      = configured_timeout;
             auto stream = engine_->makeStream(input);
+            if (stream->hasError()) {
+                const auto error = stream->statusInfo();
+                stream->finishWithoutGenerate();
+                meta_->finishUnqueuedTask(handle->identity, item.token_ids_size(), error);
+                fail_item(item.request_id(), error);
+                continue;
+            }
             stream->streamCacheResource().setPDDecodeLinearTailOnly(
                 maga_init_params_.pd_sep_config.decode_linear_tail_only);
             stream->setPrefillTpSize(peer->tp_size);
@@ -667,6 +674,9 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
                 guard.completed             = guard.status.ok() && !client_cancelled();
                 return guard.status;
             }
+            // A batch-level failure cannot certify rejection of any individual item.
+            if (!status.ok() && errorInfoFromGrpcStatus(status).code() == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE)
+                return guard.status = status;
             std::unordered_set<int64_t> accepted;
             if (status.ok() && ack.batch_id() == prefill_request.batch_id()) {
                 for (const auto& success : ack.successes())
@@ -677,9 +687,14 @@ grpc::Status DecodeRpcServer::BatchGenerateCall(grpc::ServerContext*        cont
                         || response->results(response_indices.at(request_id)).has_error_info())
                         continue;
                     // A contradictory ACK leaves admission uncertain, so cancel it.
-                    if (!accepted.erase(request_id))
+                    const bool contradictory = accepted.erase(request_id) != 0;
+                    if (!contradictory)
                         guard.submitted_prefill.erase(request_id);
                     const auto code = static_cast<ErrorCode>(error.error_info().error_code());
+                    if (contradictory && code == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE) {
+                        fail_item(request_id, {ErrorCode::EXECUTION_EXCEPTION, "contradictory Prefill batch ACK"});
+                        continue;
+                    }
                     fail_item(request_id,
                               {code == ErrorCode::NONE_ERROR ? ErrorCode::EXECUTION_EXCEPTION : code,
                                error.error_info().error_message()});
@@ -733,6 +748,9 @@ grpc::Status DecodeRpcServer::preparePDRequest(const GenerateInputPB&          r
     }
     // Preserve the configured duration on the wire; D keeps its own deadline.
     input->generate_config->timeout_ms = request.generate_config().timeout_ms();
+    const auto health = engine_->checkHealth();
+    if (!health.ok())
+        return serializeErrorMsg(std::to_string(request.request_id()), health);
     auto status = preprocessForPD(
         input, mm_processor_.get(), engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
     if (!status.ok())
@@ -991,8 +1009,6 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
         input->request_deadline_is_handoff_only = configured_timeout_ms == 0;
         input->generate_config->timeout_ms      = configured_timeout_ms;
         auto stream = engine_->makeStream(input);
-        stream->streamCacheResource().setPDDecodeLinearTailOnly(
-            maga_init_params_.pd_sep_config.decode_linear_tail_only);
         // Until enqueue succeeds, no scheduler owns this stream's terminal transition.
         struct UnenqueuedStreamGuard {
             GenerateStreamPtr stream;
@@ -1003,6 +1019,13 @@ grpc::Status DecodeRpcServer::GenerateStreamCall(grpc::ServerContext*           
                 }
             }
         } unenqueued_guard{stream};
+        if (stream->hasError()) {
+            generate_context.setStream(stream);
+            generate_context.recordRpcFailure(stream->statusInfo());
+            return generate_context.error_status;
+        }
+        stream->streamCacheResource().setPDDecodeLinearTailOnly(
+            maga_init_params_.pd_sep_config.decode_linear_tail_only);
         stream->setPrefillTpSize(peer_info->tp_size);
         stream->setPrefillCpSize(peer_info->cp_size);
         stream->setPrefillPipelineLayout(std::move(peer_info->pipeline_layout));

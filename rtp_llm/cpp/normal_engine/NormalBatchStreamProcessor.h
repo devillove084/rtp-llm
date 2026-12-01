@@ -2,6 +2,7 @@
 
 #include <list>
 #include <memory>
+#include <unordered_set>
 
 #include <torch/all.h>
 #include "absl/status/status.h"
@@ -32,6 +33,7 @@ public:
 
     virtual absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs) const;
     virtual absl::Status dispatchPrefillOnly(const StreamGroups&              stream_groups,
+                                             const std::unordered_set<int64_t>& submitted_capture_request_ids,
                                              GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
                                                  GenerationPrefillCudaGraphStatus::NOT_REQUESTED) const;
     virtual absl::StatusOr<GptModelInputs>

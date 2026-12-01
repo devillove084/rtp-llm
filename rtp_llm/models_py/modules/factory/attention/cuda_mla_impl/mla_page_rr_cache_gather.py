@@ -250,6 +250,10 @@ def _restore_mla_page_rr_prefix(
     return output
 
 
+class PageRRTableCapacityError(RuntimeError):
+    """The rank-local page table cannot represent this request geometry."""
+
+
 @dataclass(frozen=True)
 class MlaPageRRCacheGather:
     """Use physical pages for ownership and kernel pages for table/cache views."""
@@ -524,7 +528,7 @@ class MlaPageRRCacheGather:
             self.page_tokens // self.kernel_page_tokens
         )
         if required_kernel_pages > table_width:
-            raise RuntimeError(
+            raise PageRRTableCapacityError(
                 "MLA page-RR sequence exceeds the rank-local block table: "
                 f"required_kernel_pages={required_kernel_pages} width={table_width} "
                 f"shard_size={self.shard_size} shard_rank={self.shard_rank}"

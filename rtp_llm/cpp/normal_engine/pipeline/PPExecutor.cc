@@ -1106,6 +1106,10 @@ absl::Status PPExecutor::process(const ScheduleOutput& schedule_output, int64_t 
     return absl::OkStatus();
 }
 
+ServingDeviceHealthPtr PPExecutor::servingDeviceHealth() const {
+    return model_ ? model_->servingDeviceHealth() : nullptr;
+}
+
 absl::Status PPExecutor::finish() {
     ScheduleOutput empty_output;
     if (isFirstStage() && isStageRoot()) {

@@ -313,6 +313,12 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
                                                         const std::function<void(const Handle&)>& fence_local_prefill) {
     std::lock_guard<std::mutex> lock(mutex_);
     trimLocked(currentTimeMs());
+    // A caller/peer can supply a cancellation reason, but only the local
+    // capture admission decision certifies no reservation or publication.
+    const auto cancellation_reason = [&] {
+        return reason.code() == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE ?
+                   ErrorInfo(ErrorCode::CANCELLED, reason.ToString()) : reason;
+    };
     auto found = entries_.find(request_id);
     if (found == entries_.end()) {
         if (absent_fences_.count(request_id)) {
@@ -324,7 +330,7 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
             return absl::ResourceExhaustedError("PD early cancellation capacity exhausted");
         }
         const auto expires_at_ms = currentTimeMs() + kRetentionMs;
-        const bool inserted = absent_fences_.emplace(request_id, CancelFence{expires_at_ms, reason}).second;
+        const bool inserted = absent_fences_.emplace(request_id, CancelFence{expires_at_ms, cancellation_reason()}).second;
         if (inserted) {
             fence_expirations_.emplace(expires_at_ms, request_id);
             armExpirationLocked();
@@ -353,10 +359,8 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
     if (e->local_done && e->downstream_done && !active_reads_.count(e->unique_key)
         && (!e->stream || !e->stream->hasPendingLocalCleanup()))
         return CANCEL_STATUS_NOT_FOUND;
-    e->cancel_reason = reason;
     // Preserve the first local failure if it preceded the cleanup request.
-    if (prior_error.hasError())
-        e->cancel_reason = prior_error;
+    e->cancel_reason = prior_error.hasError() ? prior_error : cancellation_reason();
     if (e->cancel_reason.code() == ErrorCode::PRIORITY_PREEMPTED) {
         meta_->markPriorityPreemptionCanceling(e->identity);
     }

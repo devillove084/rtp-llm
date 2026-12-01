@@ -487,6 +487,11 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, handoff_status);
             return generate_context.error_status;
         }
+        const auto health = engine_->checkHealth();
+        if (!health.ok()) {
+            generate_context.recordRpcFailure(health);
+            return generate_context.error_status;
+        }
         ErrorInfo  registration_error;
         const auto local_deadline = engine_->getCacheManager()->prefillRequestDeadline(
             request->generate_config().unique_key(), request->generate_config().timeout_ms(), &registration_error);
@@ -823,6 +828,11 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
                 const auto support = checkPDSupport(item);
                 if (!support.supported) {
                     reject_item(ErrorCode::INVALID_PARAMS, support.reason);
+                    continue;
+                }
+                const auto health = engine_->checkHealth();
+                if (!health.ok()) {
+                    reject_item(health.code(), health.ToString());
                     continue;
                 }
                 ErrorInfo registration_error;

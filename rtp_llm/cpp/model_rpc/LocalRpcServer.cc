@@ -868,6 +868,11 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         for (int i = 0; i < batch_size; i++) {
             std::shared_ptr<GenerateInput> input;
             auto err = prepareInput(request->inputs(i), input, item_guard(i).sharedSpan(), context);
+            if (err.code() == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE) {
+                // A preparation dependency failed before engine admission. Do not
+                // fan its status out as a confirmed capture rejection for every item.
+                return rpc_status = serializeErrorMsg(std::to_string(request->inputs(i).request_id()), err);
+            }
             if (!err.ok()) {
                 // Fill error results for all requests (0..batch_size-1) to maintain 1:1 mapping.
                 const bool invalid_params = err.code() == ErrorCode::INVALID_PARAMS;
@@ -907,26 +912,28 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         // Admit each request before enqueue so an early Cancel is a fence, not
         // a successful no-op. Rejected/canceled items must not abort their siblings.
         cancel_handles.resize(batch_size);
-        std::vector<ErrorInfo>                      admission_errors(batch_size, ErrorInfo::OkStatus());
         std::vector<std::shared_ptr<GenerateInput>> active_inputs;
         std::vector<size_t>                         active_indices;
         streams.resize(batch_size);
         std::vector<bool> enqueue_successes(batch_size, false);
         for (int i = 0; i < batch_size; ++i) {
+            auto* result = response->add_results();
             if (cancel_registry) {
                 const auto timeout = normalizeRpcTimeoutMs(request->inputs(i).generate_config().timeout_ms(),
                                                            maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
-                admission_errors[i] =
+                const auto admission =
                     cancel_registry->admit(request->inputs(i), "", "", currentTimeMs() + timeout, cancel_handles[i]);
+                if (!admission.ok()) {
+                    // makeStream can reserve capture capacity. A registry rejection owns no stream.
+                    mark_item_error(i, admission.code(), "Batch admission was rejected", "BusinessError");
+                    auto* error = result->mutable_error_info();
+                    error->set_error_code(transErrorCodeToRPC(admission.code()));
+                    error->set_error_message(admission.ToString());
+                    continue;
+                }
             }
-            if (!admission_errors[i].ok()) {
-                streams[i] = engine_->makeStream(inputs[i]);
-                streams[i]->reportError(admission_errors[i].code(), admission_errors[i].ToString());
-                streams[i]->finishWithoutGenerate();
-            } else {
-                active_inputs.push_back(inputs[i]);
-                active_indices.push_back(i);
-            }
+            active_inputs.push_back(inputs[i]);
+            active_indices.push_back(i);
         }
         if (!active_inputs.empty()) {
             auto enqueue_result = engine_->enqueueMultiple(active_inputs);
@@ -949,11 +956,11 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         // collectStreamOutput is currently SERIAL: streams[0] must finish before streams[1] is drained.
         // For batch decode this is bounded (all streams advance together), but TODO: parallelize for
         // mixed-length batches.
-        for (int i = 0; i < (int)streams.size(); i++) {
+        for (const auto i : active_indices) {
             if (!streams[i]) {
                 throw std::runtime_error("enqueueMultiple returned a null stream at index " + std::to_string(i));
             }
-            auto* result = response->add_results();
+            auto* result = response->mutable_results(i);
             if (!enqueue_successes[i]) {
                 const auto code =
                     streams[i]->hasError() ? streams[i]->statusInfo().code() : ErrorCode::EXECUTION_EXCEPTION;
@@ -1170,7 +1177,7 @@ WorkerStatusInfo LocalRpcServer::getWorkerStatusInfo(int64_t latest_finished_ver
     status_info.dp_rank                 = maga_init_params_.parallelism_config.dp_rank;
     status_info.status_version          = currentTimeUs();
     status_info.latest_finished_version = status_info.engine_schedule_info.latest_finished_version;
-    status_info.alive                   = true;
+    status_info.alive                   = engine_->checkHealth().ok();
     auto quant_method                   = maga_init_params_.model_config_.quant_algo.getQuantMethod();
 
     switch (quant_method) {
@@ -1551,6 +1558,10 @@ grpc::Status LocalRpcServer::DumpTorchAllocatorInternal(grpc::ServerContext*    
 grpc::Status
 LocalRpcServer::CheckHealth(grpc::ServerContext* context, const EmptyPB* request, CheckHealthResponsePB* response) {
     RTP_LLM_LOG_DEBUG("receive cacheStatus rpc request from client: %s", context->peer().c_str());
+    const auto health = engine_->checkHealth();
+    if (!health.ok()) {
+        return serializeErrorMsg("health", health);
+    }
     response->set_health("OK");
     return grpc::Status::OK;
 }

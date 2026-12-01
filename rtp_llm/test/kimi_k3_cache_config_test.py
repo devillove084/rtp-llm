@@ -3,12 +3,16 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from rtp_llm.models.kimi_k3.kimi_k3 import KimiK3, KimiK3ModelConfig, KimiK3Mtp
+from rtp_llm.models.kimi_k3.kimi_k31 import KimiK31, KimiK31Mtp
 from rtp_llm.ops import (
+    CPRotateMethod,
     DataType,
     HybridAttentionType,
     KVCacheConfig,
     KvCacheDataType,
     KVCacheSpecType,
+    ParallelismConfig,
+    RoleType,
     TpCacheTransferMode,
 )
 from rtp_llm.utils.model_weight import W
@@ -173,6 +177,82 @@ class KimiK3MtpMediaTokenConfigTest(unittest.TestCase):
                 },
             },
         }
+
+    def test_capture_capability_and_dispatch_follow_loaded_model_identity(self):
+        from types import SimpleNamespace
+
+        import torch
+        from torch import nn
+
+        from rtp_llm.models_py.model_desc import kimi_k3, kimi_k3_mtp
+        from rtp_llm.ops.compute_ops import PyAttentionInputs
+
+        parallel = ParallelismConfig()
+        parallel.role_type = RoleType.PDFUSION
+        hidden = torch.ones(1, 2)
+        weights = SimpleNamespace(
+            weights=[{key: hidden for key in (W.mla_kv_b_w, "kimi_k3.mtp.enorm", "kimi_k3.mtp.hnorm")}]
+            * 4,
+            get_global_weight=lambda _: hidden,
+        )
+        attn = PyAttentionInputs()
+        attn.is_prefill = True
+        inputs = SimpleNamespace(input_ids=torch.ones(1), attention_inputs=attn)
+
+        def layers(*args, capture=None, **kwargs):
+            if capture is not None:
+                capture.capture_layer(0, hidden)
+            return hidden
+
+        for owner in (KimiK3, KimiK31, KimiK3Mtp, KimiK31Mtp):
+            with self.subTest(owner=owner.MODEL_TYPE):
+                checkpoint = self._checkpoint_config()
+                checkpoint["model_type"] = owner.HF_MODEL_TYPE
+                text = checkpoint["text_config"]
+                draft = issubclass(owner, KimiK3Mtp)
+                if not draft:
+                    text["linear_attn_config"]["full_attn_layers"] = [4]
+                if owner is KimiK31:
+                    text["dsa_config"] = dict(
+                        dsa_layers=[4], index_num_heads=32, index_head_dim=128,
+                        index_topk=512, index_rope_dim=0, index_k_norm_type="layernorm",
+                        index_topk_freq=1, index_skip_topk_offset=1,
+                    )
+                config = owner._from_config_json(checkpoint)
+                self.assertEqual(config.model_type, owner.MODEL_TYPE)
+                config.hidden_state_capture_layer_ids = [0]
+                # Use the loader's real descriptor selection and constructor;
+                # omit checkpoint-sized layers and the GPU workspace allocation.
+                loader = SimpleNamespace(_build_python_model=lambda cls, **_: cls(
+                    config, parallel, weights, 1, max_moe_tokens=4,
+                    prefill_kv_workspace_budget_bytes=1024,
+                ))
+                with (
+                    patch.object(kimi_k3, "Embedding", return_value=nn.Identity()),
+                    patch.object(kimi_k3, "KimiK3DecoderLayer", return_value=nn.Identity()),
+                    patch.object(kimi_k3.KimiK3Model, "_setup_dsa"),
+                    patch.object(kimi_k3, "RMSNorm", return_value=nn.Identity()),
+                    patch.object(kimi_k3_mtp, "RMSNorm", return_value=nn.Identity()),
+                    patch.object(kimi_k3_mtp.LinearFactory, "create_linear_from_weights", return_value=nn.Identity()),
+                ):
+                    model = owner._create_python_model(loader)
+                self.assertIs(type(model), kimi_k3_mtp.KimiK3MtpModel if draft else kimi_k3.KimiK3Model)
+                self.assertIs(model.supports_hidden_state_capture, owner is KimiK31)
+                model._query_layout = None
+                model._forward_layers = layers
+                model._project_local_mtp_input = lambda _: hidden
+                for requested in (False, True):
+                    inputs.capture_hidden_states = requested
+                    outputs = model(inputs, object())
+                    torch.testing.assert_close(outputs.hidden_states, hidden)
+                    if draft:
+                        torch.testing.assert_close(outputs.mtp_target_hidden_states, hidden)
+                    else:
+                        self.assertIsNone(outputs.mtp_target_hidden_states)
+                    if requested and owner is KimiK31:
+                        torch.testing.assert_close(outputs.captured_hidden_states, torch.cat((hidden, hidden), -1))
+                    else:
+                        self.assertIsNone(outputs.captured_hidden_states)
 
     def test_media_token_is_retained_without_configuring_vit(self):
         for media_token_id in (0, 17, 127):
@@ -363,6 +443,71 @@ class KimiK3MtpMediaTokenPairingTest(unittest.TestCase):
                     "image_token_index", draft.mm_related_params.special_token_ids
                 )
                 self.assertIs(draft.k3_runtime_config, original_runtime)
+
+
+class KimiK31MtpParallelismTest(unittest.TestCase):
+    def test_independent_parallelism_preserves_device_and_kv_ownership(self):
+        for role, tp_size, dp_size, query_cp in (
+            (RoleType.PREFILL, 8, 1, True),
+            (RoleType.PDFUSION, 8, 1, True),
+            (RoleType.DECODE, 4, 2, False),
+        ):
+            with self.subTest(role=role, tp_size=tp_size, dp_size=dp_size):
+                target = ParallelismConfig()
+                preserved = {
+                    "role_type": role,
+                    "tp_size": tp_size,
+                    "dp_size": dp_size,
+                    "ep_size": 8,
+                    "world_size": 8,
+                    "local_world_size": 8,
+                    "local_rank": 7,
+                    "tp_rank": 7 % tp_size,
+                    "dp_rank": 7 // tp_size,
+                    "ep_rank": 7,
+                    "world_rank": 7,
+                }
+                for field, value in preserved.items():
+                    setattr(target, field, value)
+                cp = target.prefill_cp_config
+                cp.method = (
+                    CPRotateMethod.ALL_GATHER if query_cp else CPRotateMethod.DISABLED
+                )
+                cp.kv_cache_sharded, cp.prefill_cp_size, cp.preserve_tp_layout = (
+                    True,
+                    8,
+                    query_cp,
+                )
+                original_cp = {
+                    field: getattr(cp, field)
+                    for field in (
+                        "method",
+                        "kv_cache_sharded",
+                        "prefill_cp_size",
+                        "preserve_tp_layout",
+                        "comm_buffer_size",
+                    )
+                }
+
+                draft = KimiK31Mtp.speculative_parallelism_config(target)
+
+                self.assertIsNot(draft, target)
+                self.assertIsNot(draft.prefill_cp_config, cp)
+                for field, value in preserved.items():
+                    self.assertEqual(getattr(draft, field), value, field)
+                    self.assertEqual(getattr(target, field), value, field)
+                self.assertEqual(
+                    draft.prefill_cp_config.method, CPRotateMethod.DISABLED
+                )
+                self.assertFalse(draft.prefill_cp_config.is_enabled())
+                self.assertFalse(draft.prefill_cp_config.preserve_tp_layout)
+                self.assertTrue(draft.prefill_cp_config.kv_cache_sharded)
+                self.assertEqual(draft.prefill_cp_config.prefill_cp_size, 8)
+                for field, value in original_cp.items():
+                    self.assertEqual(
+                        getattr(target.prefill_cp_config, field), value, field
+                    )
+                self.assertEqual(target.prefill_cp_config.is_enabled(), query_cp)
 
 
 if __name__ == "__main__":

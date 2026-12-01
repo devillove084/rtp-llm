@@ -452,6 +452,7 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         query_rows: int,
         execution_phase=None,
         prefill_padding_tokens=0,
+        prepared_prefill=None,
     ):
         if execution_phase not in (None, "indexer", "sfa"):
             raise ValueError(f"Unknown DSA execution phase: {execution_phase}")
@@ -468,7 +469,8 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
             raise ValueError(
                 "DSA SFA uses BF16 computation independently of cache dtype"
             )
-        self.page_rr_params = DsaPageRRParams(
+        self._prepared_prefill = prepared_prefill is not None
+        self.page_rr_params = prepared_prefill if self._prepared_prefill else DsaPageRRParams(
             attention,
             parallelism,
             max_seq_len=int(config.max_seq_len),
@@ -493,6 +495,33 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         # SM100 sparse Decode loads FP32 scales through E8M0 conversion.
         # Prefill and Decode must therefore write the same power-of-two scales.
         self.kv_cache_write_op.use_ue8m0 = workspace_owner.sfa_use_fp8
+
+    @staticmethod
+    def prepare_tp_prefill(config, parallelism, owner, inputs, phase, query_rows, padding):
+        """Prepare local metadata/arena plans without initializing a communicator."""
+        attention = config.getAttentionConfigs(parallelism.get_attn_tp_size())
+        heads = attention.head_num * parallelism.tp_size
+        dim = attention.kv_lora_rank + attention.rope_head_dim
+        if (attention.mla_fp8_compute or not 0 < heads <= 128 or owner.heads != heads
+                or dim != owner.latent_dim + owner.suffix_dim or min(dim, owner.value_dim) <= 0):
+            raise ValueError("inconsistent DSA TP Prefill head geometry")
+        params = DsaPageRRParams(
+            attention, parallelism, query_rows=query_rows, prefill_padding_tokens=padding,
+            max_seq_len=int(config.max_seq_len), workspace_owner=owner,
+        )
+        params.prepare(inputs)
+        rows = params.query_indices.numel()
+        if (query_rows != params.positions_d.numel() or query_rows != rows * parallelism.tp_size
+                or params.query_positions.shape != (rows,) or params.query_requests.shape != (rows,)
+                or params.query_indices.device != owner.device):
+            raise ValueError("inconsistent DSA TP Prefill query shard geometry")
+        capacities = []
+        for name in ((phase,) if phase is not None else ("indexer", "sfa")):
+            execution = params.prepare_execution(name)
+            wire = execution.shapes.get("cache.gather")
+            capacities.append((name, execution.plan.page_capacity, (wire[0], str(wire[1])) if wire else None))
+        geometry = (rows, heads, dim, owner.value_dim, tuple(params.kv_lens_host))
+        return params, geometry, (params.page_size, params.kernel_page_size, capacities)
 
     def decode_query(self, query, layer_id):
         """Absorbed decode query of every head [rows, heads, 192] in the kernel's head layout.
@@ -529,7 +558,12 @@ class SparseMlaPageRRImpl(SparseMlaImpl):
         self.fmha_params = self.page_rr_params
         self.rope_params = self.page_rr_params
         self.cp_params = self.page_rr_params
-        self.prepare(inputs)
+        if self._prepared_prefill:
+            self._prepared_prefill = False
+            self.fmha_impl.plan(self.page_rr_params, self.page_rr_params.block_table, inputs)
+            self.attn_inputs = inputs
+        else:
+            self.prepare(inputs)
 
     def _write_kv_cache(self, compressed_kv, k_pe, kv_cache):
         params = self.page_rr_params

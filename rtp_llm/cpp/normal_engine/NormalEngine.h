@@ -3,6 +3,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
 #include "absl/status/status.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
@@ -36,6 +38,7 @@ public:
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
     absl::Status                      stop() override;
+    ErrorInfo                         checkHealth() const override;
 
     KVCacheInfo  getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) override;
     absl::Status step();
@@ -60,6 +63,10 @@ private:
                                                                     size_t temporary_block_num);
 #endif
 
+    bool claimSchedulerAdmission(GenerateStreamPtr& stream);
+    bool rejectUnhealthyStream(const GenerateStreamPtr& stream) const;
+    GenerateStreamPtr createErrorStream(const std::shared_ptr<GenerateInput>& input, const ErrorInfo& error);
+    std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>> enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams);
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
@@ -104,6 +111,11 @@ private:
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
     bool                                          dynamic_decode_gate_enabled_ = false;
+    std::mutex                                    stop_mutex_;
+    std::mutex                                    capture_admission_mutex_;
+    bool                                          capture_admission_closed_ = false;
+    // Cached before the loop starts; health readers never dereference a draining executor.
+    ServingDeviceHealthPtr                        serving_device_health_;
     std::unique_ptr<Executor>                     executor_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;

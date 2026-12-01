@@ -3,6 +3,7 @@
 #include <atomic>
 #include <utility>
 
+#include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "absl/status/status.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerBase.h"
@@ -60,6 +61,10 @@ public:
     virtual std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams);
 
     virtual std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input);
+
+    virtual ErrorInfo checkHealth() const {
+        return ErrorInfo::OkStatus();
+    }
 
     virtual absl::Status stop() = 0;
 

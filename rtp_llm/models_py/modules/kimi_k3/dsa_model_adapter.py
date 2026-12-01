@@ -2,12 +2,15 @@
 
 import copy
 from collections.abc import Mapping
+from itertools import accumulate
 from types import SimpleNamespace
 
 import torch
 
 from rtp_llm.models_py.model_desc.block_map import (
+    LayerCacheTagError,
     get_attention_inputs_value,
+    get_group_tags_for_layers,
     get_primary_attention_inputs,
 )
 from rtp_llm.ops import HybridAttentionType, KvCacheDataType, RoleType
@@ -71,6 +74,59 @@ def _dsa_activation_budgets(config, parallelism, *, prefill_query_cp):
         )
     )
     return ordinary, natural
+
+
+class _CaptureRejectedPrefill(dict):
+    """Prepared serving FMHAs with a capture-only error scoped to this batch."""
+
+    def __init__(self, fmhas, error):
+        super().__init__(fmhas)
+        self.capture_preflight_error = error
+
+
+def _capture_request_layout(attn, mirrors, rows, *, indexer_only):
+    # Device-state producers can omit host planning views. Preserve device fields
+    # and deduplicate copies of identical views shared by several cache groups.
+    for name in (
+        "input_lengths", "prefix_lengths", "cu_seqlens", "kv_cache_block_id", "kv_cache_kernel_block_id",
+    ):
+        tensor = getattr(attn, name)
+        if tensor is None or tensor.numel() == 0:
+            tensor = getattr(attn, name + "_device")
+            if tensor is None or tensor.numel() == 0:
+                continue
+        if tensor.is_cuda:
+            key = (tensor.device, tensor.dtype, tensor.data_ptr(), tensor.shape, tensor.stride())
+            if key not in mirrors:
+                mirrors[key] = tensor.cpu()
+            tensor = mirrors[key]
+        setattr(attn, name, tensor)
+
+    lengths, prefixes = attn.input_lengths, attn.prefix_lengths
+    if any(t is None or t.ndim != 1 or t.device.type != "cpu"
+           or t.dtype not in (torch.int32, torch.int64) for t in (lengths, prefixes)):
+        raise ValueError("capture requires host request and prefix lengths")
+    requests = tuple(lengths.tolist()), tuple(prefixes.tolist())
+    q, prefix = requests
+    if not q or len(q) != len(prefix) or min(q) < 0 or min(prefix) < 0 or sum(q) != rows:
+        raise ValueError("invalid Prefill request/prefix lengths")
+    offsets = tuple(accumulate(q, initial=0))
+    cu = attn.cu_seqlens
+    if cu is None or cu.numel() == 0:
+        attn.cu_seqlens = lengths.new_tensor(offsets)
+    elif cu.ndim != 1 or cu.dtype not in (torch.int32, torch.int64) or tuple(cu.tolist()) != offsets:
+        # PageRR ignores the indexer's CPU offsets. If neither primary nor KDA
+        # uses that group, check its real offsets before downgrading the error.
+        source = attn.cu_seqlens_device if indexer_only else None
+        if (
+            source is None
+            or source.shape != (len(offsets),)
+            or source.dtype not in (torch.int32, torch.int64)
+            or tuple(source.tolist()) != offsets
+        ):
+            raise ValueError("Prefill cumulative offsets disagree with request lengths")
+        return requests, "stale non-primary indexer_kv CPU cu_seqlens"
+    return requests, None
 
 
 class KimiK31ModelAdapter:
@@ -406,6 +462,108 @@ class KimiK31ModelAdapter:
                 for tag in tags
             }
         return create(tagged)
+
+    def _prepare_dsa_tp_batch(self, inputs):
+        from rtp_llm.models_py.distributed.collective_torch import Group, get_process_group
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_page_rr_impl import SparseMlaPageRRImpl
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_page_rr_cache_gather import PageRRTableCapacityError
+        from rtp_llm.ops.compute_ops import PyAttentionInputs
+
+        records, contracts, error = [], [], None
+        tagged = inputs.attention_inputs
+        mapping = isinstance(tagged, Mapping)
+        indexer_only = False
+        capture_error = None
+        try:
+            if mapping:
+                if not tagged or any(
+                    not isinstance(tag, str) or not tag or not isinstance(value, PyAttentionInputs)
+                    for tag, value in tagged.items()
+                ):
+                    raise ValueError("DSA requires a nonempty attention input for each cache tag")
+                tags = self._get_fmha_group_tags()
+                tags = tuple(tagged if tags is None else tags)
+                if not tags or len(set(tags)) != len(tags) or any(tag not in tagged for tag in tags):
+                    raise ValueError("DSA attention input tags do not match cache groups")
+                if self.kv_cache is not None:
+                    required = get_group_tags_for_layers(
+                        self.kv_cache, (i for i, layer in enumerate(self.layers)
+                                        if layer.layer_type == HybridAttentionType.LINEAR)
+                    )
+                    if any(tag not in tagged for tag in required):
+                        raise ValueError("missing attention input for K3.1 decoder layer")
+                    indexer_only = (
+                        "indexer_kv" in tags
+                        and "indexer_kv" not in required
+                        and next(iter(tagged)) != "indexer_kv"
+                    )
+            elif isinstance(tagged, PyAttentionInputs):
+                tags = (None,)
+            else:
+                raise ValueError("DSA requires tagged or single attention inputs")
+            groups = tagged.values() if mapping else (tagged,)
+            # A local mode must not decide whether to enter the TP vote. Native
+            # admission has already selected a real eager context on every rank.
+            if any(not a.is_prefill or a.is_target_verify or a.is_draft_extend
+                   or a.is_warmup or a.is_cuda_graph for a in groups):
+                raise ValueError("capture requires eager target Prefill on every cache tag")
+            mirrors = {}
+            requests = None
+            rows, padding = inputs.input_ids.numel(), inputs.prefill_padding_tokens
+            for tag, attn in (tagged.items() if mapping else ((None, tagged),)):
+                layout, diagnostic = _capture_request_layout(
+                    attn, mirrors, rows, indexer_only=indexer_only and tag == "indexer_kv"
+                )
+                if diagnostic:
+                    capture_error = diagnostic
+                if requests is not None and requests != layout:
+                    raise ValueError("KDA/DSA cache tags disagree on Prefill request/prefix lengths")
+                requests = layout
+            # Compare logical request ownership, never rank-local physical page IDs.
+            contracts.append((tuple(sorted(tagged)) if mapping else None, requests))
+            shared = None
+            for tag in tags:
+                attn = tagged[tag] if mapping else tagged
+                phase = ("indexer" if tag == "indexer_kv" else "sfa") if mapping else None
+                params, geometry, wire = SparseMlaPageRRImpl.prepare_tp_prefill(
+                    self.config, self.parallelism_config, self.dsa_workspace,
+                    attn, phase, rows, padding,
+                )
+                if shared is not None and shared != geometry:
+                    raise ValueError("DSA cache tags disagree on Prefill geometry")
+                shared = geometry
+                records.append((tag, attn, phase, params))
+                contracts.append((tag, rows, padding, geometry, wire))
+        except (ValueError, PageRRTableCapacityError, LayerCacheTagError) as exc:
+            # A backend can report a fatal device error through a validation exception.
+            from rtp_llm.models_py.model_desc.hidden_state_capture import is_fatal_capture_error
+
+            if is_fatal_capture_error(exc):
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+        vote = ((mapping, contracts), error, capture_error)
+        votes = [vote]
+        if self.tp_size > 1:
+            votes = [None] * self.tp_size
+            torch.distributed.all_gather_object(votes, vote, group=get_process_group(Group.TP))
+        errors = [f"rank {rank}: {msg}" for rank, (_, msg, _) in enumerate(votes) if msg]
+        if errors or any(contract != votes[0][0] for contract, _, _ in votes):
+            reason = "; ".join(errors) or "rank batch/tag geometry differs"
+            raise ValueError(f"DSA TP Prefill layout disagreement: {reason}")
+
+        self.dsa_workspace.graph_cache_groups = len(records)
+        result = {
+            tag: SparseMlaPageRRImpl(
+                self.config, self.parallelism_config, self.weight, attn, self.fmha_config, False,
+                workspace_owner=self.dsa_workspace, execution_phase=phase,
+                query_rows=inputs.input_ids.numel(), prefill_padding_tokens=inputs.prefill_padding_tokens,
+                prepared_prefill=params,
+            ) for tag, attn, phase, params in records
+        }
+        for rank, (_, _, diagnostic) in enumerate(votes):
+            if diagnostic:
+                return _CaptureRejectedPrefill(result, f"rank {rank}: {diagnostic}")
+        return result if mapping else result[None]
 
     def _initialize_mtp_hidden_handoff(self, init_resource):
         # CP's public output keeps only LM-head rows. Recurrent MTP must retain

@@ -258,6 +258,7 @@ struct MtpExecutorTestConfig {
 
     SpeculativeType sp_type                   = SP_TYPE_MTP;
     int64_t         dspark_mask_token_id      = -1;
+    bool            enable_hidden_state_capture = false;
     RoleType        role_type                 = RoleType::PDFUSION;
     bool            enable_batch_record       = false;
     double          record_decode_sample_rate = 1.0;
@@ -511,17 +512,6 @@ public:
         event_name_ = std::move(name);
     }
 
-    std::optional<std::string> takeDeferredHiddenStateCaptureError() override {
-        if (deferred_hidden_state_capture_error_.has_value() && forward_trace_ != nullptr) {
-            forward_trace_->push_back(forward_trace_label_ + ".capture_error_taken");
-        }
-        return std::exchange(deferred_hidden_state_capture_error_, std::nullopt);
-    }
-
-    void setDeferredHiddenStateCaptureError(std::string error_message) {
-        deferred_hidden_state_capture_error_ = std::move(error_message);
-    }
-
     void prepareAttentionInputs(const GptModelInputs& inputs) override {
         if (input_observer_) {
             input_observer_(inputs);
@@ -681,7 +671,6 @@ private:
     bool                                       skip_input_check_ = false;
     size_t                                     forward_count_    = 0;
     std::optional<bool>                        expected_is_target_verify_;
-    std::optional<std::string>                 deferred_hidden_state_capture_error_;
     std::string                                publication_error_;
     std::exception_ptr                         publication_exception_;
     std::function<void()>                      publication_observer_;
@@ -1049,6 +1038,9 @@ public:
         // createEngineInitParams resets MM defaults; apply the requested style afterwards.
         model_config.mm_model_config.mm_position_ids_style              = test_config.mm_position_ids_style;
         params.model_config_.mm_model_config.mm_position_ids_style      = test_config.mm_position_ids_style;
+        if (test_config.enable_hidden_state_capture) {
+            params.model_config_.hidden_state_capture_layer_ids = {0};
+        }
         params.sp_config                                                = sp_config;
         params.pd_sep_config.role_type                                  = test_config.role_type;
         params.parallelism_config.role_type                             = test_config.role_type;
@@ -1186,13 +1178,15 @@ public:
                                       bool                       simulate_multi_dp,
                                       bool                       expect_draft_forward,
                                       bool                       simulate_cp_mutation    = false,
-                                      std::optional<std::string> deferred_capture_error  = std::nullopt,
+                                      bool                       drop_capture            = false,
                                       SpeculativeType            sp_type                 = SP_TYPE_MTP,
                                       bool                       existing_stream_error   = false,
-                                      bool                       enable_frontend_metrics = false) {
+                                      bool                       enable_frontend_metrics = false,
+                                      bool                       strict_capture          = false) {
         MtpExecutorTestConfig test_config;
         test_config.role_type = role_type;
         test_config.sp_type   = sp_type;
+        test_config.enable_hidden_state_capture = true;
         if (sp_type == SP_TYPE_DSPARK) {
             test_config.dspark_mask_token_id = 0;
         }
@@ -1207,9 +1201,16 @@ public:
         target_only_stream->generateConfig()->frontend_metric_streaming = enable_frontend_metrics;
         const bool expect_frontend_samples = enable_frontend_metrics && isKmonMetricReportingEnabled();
         EXPECT_TRUE(target_only_stream->generateConfig()->isPrefillOnly());
-        EXPECT_TRUE(target_only_stream->generateConfig()->reuse_cache);
+        if (strict_capture) {
+            target_only_stream->generateConfig()->capture_hidden_states = true;
+            target_only_stream->generateConfig()->reuse_cache           = false;
+        } else {
+            EXPECT_TRUE(target_only_stream->generateConfig()->reuse_cache);
+        }
         EXPECT_FALSE(target_only_stream->reuseCache());
 
+        const auto reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+        target_only_stream->setHiddenStateCaptureReservation(reservation);
         auto target_input                  = GptModelInputs{};
         target_input.combo_tokens          = torch::tensor({0, 1, 2, 3}, torch::kInt32);
         target_input.input_lengths         = torch::tensor({4}, torch::kInt32);
@@ -1221,23 +1222,31 @@ public:
         auto target_output = GptModelOutputs{};
         target_output.all_hidden_states =
             torch::tensor({0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f}).reshape({4, 2});
+        if (strict_capture && !drop_capture) {
+            target_output.submitted_capture_request_ids.insert(target_only_stream->streamId());
+        }
         vector<string> forward_trace;
         components.fake_target_model->setInputs({target_input});
         components.fake_target_model->setOutputs({target_output});
         components.fake_target_model->setForwardTrace(&forward_trace, "target");
-        if (existing_stream_error) {
-            components.fake_target_model->setForwardObserver([target_only_stream, &forward_trace]() {
-                target_only_stream->reportError(ErrorCode::INVALID_PARAMS, "existing request error");
-                forward_trace.push_back("target.request_error_reported");
+        if (existing_stream_error || drop_capture) {
+            components.fake_target_model->setForwardObserver([&, target_only_stream]() {
+                if (drop_capture) {
+                    EXPECT_TRUE(reservation->active());
+                    if (!strict_capture) {
+                        reservation->cancel();
+                    }
+                    forward_trace.push_back("target.capture_dropped");
+                }
+                if (existing_stream_error) {
+                    target_only_stream->reportError(ErrorCode::INVALID_PARAMS, "existing request error");
+                    forward_trace.push_back("target.request_error_reported");
+                }
             });
         }
         auto* draft_forward_model =
             sp_type == SP_TYPE_DSPARK ? components.fake_draft_prefill_model.get() : components.fake_draft_model.get();
         draft_forward_model->setForwardTrace(&forward_trace, "draft");
-        if (deferred_capture_error.has_value()) {
-            components.fake_target_model->setDeferredHiddenStateCaptureError(*deferred_capture_error);
-        }
-
         if (expect_draft_forward) {
             auto draft_input                  = GptModelInputs{};
             draft_input.combo_tokens          = sp_type == SP_TYPE_DSPARK ? torch::tensor({0, 1, 2, 3}, torch::kInt32) :
@@ -1267,17 +1276,17 @@ public:
 
         auto status = components.executor->process(ScheduleOutput{{target_only_stream}});
         ASSERT_TRUE(status.ok());
-        if (deferred_capture_error.has_value()) {
-            EXPECT_TRUE(target_only_stream->hasError());
+        if (existing_stream_error) {
             auto output = target_only_stream->nextOutput();
             ASSERT_FALSE(output.ok());
-            if (existing_stream_error) {
-                EXPECT_EQ(output.status().code(), ErrorCode::INVALID_PARAMS);
-                EXPECT_EQ(target_only_stream->stopReason(), "existing request error");
-                EXPECT_NE(output.status().ToString().find("existing request error"), std::string::npos);
-            } else {
-                EXPECT_NE(output.status().ToString().find(*deferred_capture_error), std::string::npos);
-            }
+            EXPECT_EQ(output.status().code(), ErrorCode::INVALID_PARAMS);
+            EXPECT_EQ(target_only_stream->stopReason(), "existing request error");
+        } else if (strict_capture && drop_capture) {
+            auto output = target_only_stream->nextOutput(10);
+            ASSERT_FALSE(output.ok());
+            EXPECT_EQ(output.status().code(), ErrorCode::EXECUTION_EXCEPTION);
+            EXPECT_FALSE(target_only_stream->hasEvent(StreamEvents::GenerateDone));
+            EXPECT_EQ(target_only_stream->outputTokenLen(), 0);
         } else {
             EXPECT_FALSE(target_only_stream->hasError());
             EXPECT_TRUE(target_only_stream->hasEvent(StreamEvents::GenerateDone));
@@ -1308,14 +1317,14 @@ public:
         }
 
         vector<string> expected_forward_trace{"target"};
+        if (drop_capture) {
+            expected_forward_trace.push_back("target.capture_dropped");
+        }
         if (existing_stream_error) {
             expected_forward_trace.push_back("target.request_error_reported");
         }
         if (expect_draft_forward) {
             expected_forward_trace.push_back("draft");
-        }
-        if (deferred_capture_error.has_value()) {
-            expected_forward_trace.push_back("target.capture_error_taken");
         }
         EXPECT_EQ(forward_trace, expected_forward_trace);
         EXPECT_EQ(target_model->forwardCount(), 1);
@@ -2816,19 +2825,19 @@ TEST_F(MtpExecutorTest, testCpPrefillDoesNotFallBackWithoutHiddenBuffers) {
 
 TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsReachTerminalBeforeEarlyReturn) {
     ScopedMtpMetricsServing serving;
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, std::nullopt, SP_TYPE_MTP, false, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, false, SP_TYPE_MTP, false, true);
 }
 
 TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsReachTerminalAfterAlignment) {
     ScopedMtpMetricsServing serving;
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_MTP, false, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, false, SP_TYPE_MTP, false, true);
 }
 
 TEST_F(MtpExecutorTest, testTargetOnlyFrontendMetricsAreSuppressedDuringWarmup) {
     ScopedMtpMetricsServing      serving;
     ScopedKmonMetricsSuppression warmup;
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, std::nullopt, SP_TYPE_MTP, false, true);
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_MTP, false, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, false, SP_TYPE_MTP, false, true);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, false, SP_TYPE_MTP, false, true);
 }
 
 TEST_F(MtpExecutorTest, testTargetOnlyRunsTargetPrefillWithoutDraftOrSampling) {
@@ -2839,30 +2848,37 @@ TEST_F(MtpExecutorTest, testTargetOnlyRunsDraftPrefillForMultiDpAlignmentWithout
     runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true);
 }
 
-TEST_F(MtpExecutorTest, testDeferredCaptureErrorDoesNotOverwriteExistingStreamError) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, "injected capture failure", SP_TYPE_MTP, true);
+TEST_F(MtpExecutorTest, testStrictPrefillUsesTargetSubmissionAfterDraftAlignment) {
+    for (bool dropped : {false, true}) {
+        SCOPED_TRACE(dropped);
+        runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, dropped, SP_TYPE_MTP, false, false, true);
+    }
 }
 
-TEST_F(MtpExecutorTest, testDeferredCaptureErrorCompletesMultiDpDraftAlignmentBeforeFailing) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, "injected capture failure");
+TEST_F(MtpExecutorTest, testCaptureDropDoesNotOverwriteExistingStreamError) {
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, false, false, true, SP_TYPE_MTP, true);
+}
+
+TEST_F(MtpExecutorTest, testCaptureDropPreservesMultiDpDraftAlignmentAndResponse) {
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, true);
 }
 
 TEST_F(MtpExecutorTest, testDSparkTargetOnlySingleDpRunsCommitBeforeDispatch) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, false, std::nullopt, SP_TYPE_DSPARK);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, false, true, false, false, SP_TYPE_DSPARK);
 }
 
-TEST_F(MtpExecutorTest, testDSparkDeferredCaptureErrorSingleDpRunsCommitBeforeFailing) {
+TEST_F(MtpExecutorTest, testDSparkCaptureDropSingleDpRunsCommitAndCompletes) {
     runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, false, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
+        RoleType::PREFILL, false, true, false, true, SP_TYPE_DSPARK);
 }
 
 TEST_F(MtpExecutorTest, testDSparkTargetOnlyMultiDpAlignmentRunsCommitDraftAfterTargetWithoutSampling) {
-    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, std::nullopt, SP_TYPE_DSPARK);
+    runTargetOnlyPrefillScenario(RoleType::PREFILL, true, true, false, false, SP_TYPE_DSPARK);
 }
 
-TEST_F(MtpExecutorTest, testDSparkDeferredCaptureErrorCompletesMultiDpCommitAlignmentBeforeFailing) {
+TEST_F(MtpExecutorTest, testDSparkCaptureDropPreservesMultiDpCommitAlignmentAndResponse) {
     runTargetOnlyPrefillScenario(
-        RoleType::PREFILL, true, true, false, "injected dspark capture failure", SP_TYPE_DSPARK);
+        RoleType::PREFILL, true, true, false, true, SP_TYPE_DSPARK);
 }
 
 TEST_F(MtpExecutorTest, testTargetOnlyEarlyReturnRequiresSingleDpReplica) {
@@ -3494,7 +3510,7 @@ void MtpExecutorTest::runSingleBatchDecodeScenario(bool                         
         prefill_only_input.prefix_lengths        = torch::tensor({0}, torch::kInt32);
         prefill_only_input.lm_output_indexes     = torch::tensor({3}, torch::kInt32);
         prefill_only_input.skip_lm_head          = true;
-        prefill_only_input.capture_hidden_states = true;
+        prefill_only_input.capture_hidden_states = false;
     }
 
     /** A disabled sampling request stays greedy even when its configured top_k is not one. */

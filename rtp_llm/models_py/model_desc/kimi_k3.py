@@ -448,6 +448,83 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
                 model_config.layernorm_eps,
             )
 
+        if type(self) is KimiK3Model and getattr(model_config, "model_type", None) == "kimi_k31":
+            self._init_capture_context(
+                self._capture_canonical_layer, self._capture_canonical_final
+            )
+
+    def _capture_canonical_layer(self, hidden, residual):
+        # A gathered tensor already owns its storage; local workspaces may be reused.
+        if self.tp_size > 1 and self._query_layout is None:
+            return hidden
+        return hidden.clone()
+
+    def _capture_layer_output(
+        self, capture, index, hidden, anchors=None, *,
+        mlp_delta=None, mlp_shared_delta=None,
+    ):
+        if capture is None or not capture.enabled or index not in capture.layer_ids:
+            return
+        if anchors is not None and self.num_blocks:
+            if index + 1 == len(self.layers):
+                # Capture the final consumer's existing mixture below the loop.
+                return
+            if capture.wants_layer(index):
+                try:
+                    consumer = self.layers[index + 1]
+                    block_size = consumer.block_size
+                    # AttnRes consumes deferred MLP deltas in place, rounding
+                    # routed + shared before adding the prefix. Use its native
+                    # path on a private prefix; serving must consume them once.
+                    prefix = hidden.clone() if mlp_delta is not None else hidden
+                    hidden = consumer.attention_residual(
+                        prefix,
+                        anchors,
+                        num_blocks=(index + block_size) // block_size,
+                        delta=mlp_delta,
+                        shared_delta=mlp_shared_delta,
+                        block_write_idx=-1,
+                        output_norm_weight=None,
+                    )
+                except Exception as error:
+                    # A failed tap must not affect serving or skip a TP gather.
+                    # The shared policy still propagates fatal device/OOM errors.
+                    capture._record_error(error)
+        # Schedule collectives from the shared plan, never rank-local capture errors.
+        # Keep them outside the helper's recoverable capture-only exception boundary.
+        if anchors is not None and self._outer_layout is not None:
+            # Loop taps are natural SP rows; final serving output is already
+            # zigzag. Preserve the complete shard for the shared CP restore.
+            hidden = self._row_exchange.exchange(
+                hidden, self._routing_plan, "to_zigzag"
+            )
+        if self.tp_size > 1 and self._query_layout is None:
+            hidden = all_gather(hidden, Group.TP)
+        capture.capture_layer(index, hidden)
+
+    def _capture_canonical_final(self, hidden, residual):
+        return self.norm(hidden)
+
+    def _capture_batch_requested(self, inputs):
+        # Native admission agrees the request bit and configured layer IDs across TP.
+        # Only the K31 target registered a plan; K3 and native drafts have no IDs.
+        return (
+            getattr(inputs, "capture_hidden_states", False)
+            and bool(self._capture_context.layer_ids)
+            and self.parallelism_config.role_type != RoleType.DECODE
+            and not (inputs.input_ids.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+
+    def _is_eager_capture_prefill(self, inputs):
+        primary = get_primary_attention_inputs(inputs, self.kv_cache)
+        return (
+            primary.is_prefill
+            and not primary.is_warmup
+            and not primary.is_target_verify
+            and not primary.is_draft_extend
+            and not primary.is_cuda_graph
+        )
+
     def initialize(self, init_resource) -> bool:
         ready = super().initialize(init_resource)
         self._return_mtp_target_hidden = init_resource.is_speculative
@@ -604,6 +681,16 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None
     ):
         self._prepared_host_inputs = None
+        if (
+            not is_cuda_graph
+            and self._capture_batch_requested(inputs)
+            and self.dsa_workspace is not None
+            and not self.prefill_query_cp
+        ):
+            self._prepared_kda_prefill = None
+            fmha_impl = self._prepare_dsa_tp_batch(inputs)
+            self._prepared_host_inputs = (fmha_impl, inputs)
+            return fmha_impl
         copied = _ensure_host_prefill_metadata(inputs)
         fmha_impl = self._prepare_fmha_impl(
             inputs, is_cuda_graph, cuda_graph_selection_mode
@@ -743,6 +830,7 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         fmha_impl,
         sequence_parallel_input=False,
         gather_output=True,
+        capture=None,
     ):
         has_prepared_fmha = fmha_impl is not None
         if not has_prepared_fmha:
@@ -916,6 +1004,11 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
                 hidden = layer(
                     hidden, anchors, fmha, cache, attention_inputs, metadata, valid_mask
                 )
+            if capture is not None:
+                self._capture_layer_output(
+                    capture, index, hidden, anchors,
+                    mlp_delta=mlp_delta, mlp_shared_delta=mlp_shared_delta,
+                )
         if self.num_blocks:
             hidden = (
                 self.final_residual(
@@ -931,6 +1024,8 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
                 hidden = self._row_exchange.exchange(
                     hidden, self._routing_plan, "to_zigzag"
                 )
+        if capture is not None and self.num_blocks:
+            self._capture_layer_output(capture, len(self.layers) - 1, hidden)
         hidden = self._publish_mtp_prefill_hidden(hidden)
         return (
             all_gather(hidden, Group.TP)
@@ -939,11 +1034,28 @@ class KimiK3Model(KimiK31ModelAdapter, GptModelBase):
         )
 
     def forward(self, inputs, fmha_impl=None):
+        capture_error = None
+        if self._capture_batch_requested(inputs):
+            # Direct eager callers need the same agreement before inspecting a local tag.
+            if fmha_impl is None:
+                fmha_impl = self.prepare_fmha_impl(inputs)
+            capture_error = getattr(fmha_impl, "capture_preflight_error", None)
+            if capture_error is None and self._is_eager_capture_prefill(inputs):
+                capture = self.capture_context(True)
+                hidden = self._forward_layers(None, inputs, fmha_impl, capture=capture)
+                outputs = capture.finalize(hidden)
+                if self._return_mtp_target_hidden:
+                    outputs.mtp_target_hidden_states = hidden
+                return outputs
         hidden = self._forward_layers(None, inputs, fmha_impl)
         normalized = self.norm(hidden)
         if self._return_mtp_target_hidden:
-            return PyModelOutputs(normalized, hidden)
-        return PyModelOutputs(normalized)
+            outputs = PyModelOutputs(normalized, hidden)
+        else:
+            outputs = PyModelOutputs(normalized)
+        if capture_error is not None:
+            outputs.capture_error = capture_error
+        return outputs
 
     def _initialize_nvfp4_direct_ag(self, init_resource):
         if self.tp_size == 1 or init_resource.is_decode_role:

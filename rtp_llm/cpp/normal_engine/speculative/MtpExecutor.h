@@ -49,6 +49,8 @@ public:
                          int32_t                                        kv_cache_group_num = 1,
                          bool                                           warm_up            = false);
 
+    ServingDeviceHealthPtr servingDeviceHealth() const override;
+    HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     absl::Status finish() override;
     bool         updateEplbConfig(const EPLBConfig& config) override;

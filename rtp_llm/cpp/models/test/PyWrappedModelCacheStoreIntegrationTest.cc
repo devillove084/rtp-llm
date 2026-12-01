@@ -1,4 +1,8 @@
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <ATen/record_function.h>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -9,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 #include <pybind11/pybind11.h>
@@ -72,10 +77,6 @@ struct PyWrappedModelTestPeer {
         return model.generation_prefill_graph_runner_ != nullptr;
     }
 
-    static bool attentionInputsPrepared(const PyWrappedModel& model) {
-        return model.prepared_attention_inputs_.load(std::memory_order_acquire);
-    }
-
     static py::dict preparedTagMetadata(const PyWrappedModel& model, bool include_common = false) {
         py::dict result;
         auto     inputs_by_tag = model.attention_inputs_by_tag_;
@@ -90,9 +91,226 @@ struct PyWrappedModelTestPeer {
         }
         return result;
     }
+
+    static HiddenStateCapturePublisher* capturePublisher(PyWrappedModel& model) {
+        return model.hidden_state_capture_publisher_.get();
+    }
+
+    static bool attentionInputsPrepared(const PyWrappedModel& model) {
+        return model.prepared_attention_inputs_.load(std::memory_order_acquire);
+    }
+
+    static py::dict preparedAttentionMetadata(const PyWrappedModel& model) {
+        py::dict result;
+        result["input_lengths"]    = model.attention_inputs_.input_lengths.cpu().clone();
+        result["position_ids"]     = model.attention_inputs_.combo_position_ids.cpu().clone();
+        result["kernel_block_ids"] = model.attention_inputs_.kv_cache_kernel_block_id_device.cpu().clone();
+        return result;
+    }
+
+    // Idle is not proof of successful publication or safe quota release.
+    static bool waitCaptureDrain(HiddenStateCapturePublisher& publisher, std::chrono::milliseconds timeout) {
+        std::optional<py::gil_scoped_release> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+        std::unique_lock<std::mutex> lock(publisher.state_mutex_);
+        const auto                   idle = [&] {
+            return publisher.pending_.empty() && !publisher.worker_active_ && !publisher.cleanup_requested_;
+        };
+        const bool ready =
+            publisher.state_changed_.wait_for(lock, timeout, [&] { return publisher.worker_finished_ || idle(); });
+        return ready && idle();
+    }
+
+    static bool pollCapture(HiddenStateCapturePublisher& publisher) {
+        {
+            std::lock_guard<std::mutex> lock(publisher.state_mutex_);
+            publisher.cleanup_requested_ = true;
+        }
+        publisher.state_changed_.notify_all();
+        return waitCaptureDrain(publisher, std::chrono::seconds(10));
+    }
+
+    static void drainCapture(PyWrappedModel& model) {
+        if (auto* publisher = capturePublisher(model)) {
+            if (!waitCaptureDrain(*publisher, std::chrono::seconds(10))) {
+                throw std::runtime_error("capture worker did not drain within 10 seconds");
+            }
+        }
+    }
+
+    static HiddenStateCaptureStats captureStats(PyWrappedModel& model) {
+        auto* publisher = capturePublisher(model);
+        return publisher ? publisher->stats() : HiddenStateCaptureStats{};
+    }
+
+    static HiddenStateCaptureFatalState captureFatalState(PyWrappedModel& model) {
+        auto* publisher = capturePublisher(model);
+        return publisher ? publisher->fatalState() : HiddenStateCaptureFatalState{};
+    }
+
+    static py::dict captureRuntimeBoundary(HiddenStateCapturePublisher& publisher,
+                                           int                          domain,
+                                           int                          code,
+                                           int                          resource_device,
+                                           int                          current_device,
+                                           int                          get_code,
+                                           int                          operation) {
+        ServingRuntimeResult result;
+        int                  operation_calls = 0;
+        {
+            py::gil_scoped_release release;
+            result = runServingDeviceOperation(
+                publisher.owner_ ? publisher.serving_device_health_.get() : nullptr,
+                static_cast<DeviceRuntimeDomain>(domain),
+                publisher.local_rank_,
+                resource_device,
+                static_cast<DeviceRuntimeOperation>(operation),
+                [&](int& current) {
+                    current = current_device;
+                    return get_code;
+                },
+                [&] {
+                    ++operation_calls;
+                    return code;
+                });
+            if (result.fault.operation != DeviceRuntimeOperation::STREAM_QUERY || result.fault.code != 600) {
+                try {
+                    publisher.checkRuntimeResult(result.fault);
+                } catch (const std::exception&) {}
+            }
+        }
+        py::dict observed;
+        observed["performed"]       = result.operation_performed;
+        observed["operation_calls"] = operation_calls;
+        observed["code"]            = result.fault.code;
+        observed["device"]          = result.fault.device;
+        observed["operation"]       = static_cast<int>(result.fault.operation);
+        observed["serving_healthy"] = publisher.servingDeviceHealth()->healthy();
+        const auto owner            = publisher.fatalState();
+        observed["owner_code"]      = owner.runtime_fault ? owner.runtime_fault->code : 0;
+        observed["owner_operation"] = owner.runtime_fault ? static_cast<int>(owner.runtime_fault->operation) : -1;
+        return observed;
+    }
+
+    static void latchOwnerFailure(HiddenStateCapturePublisher& publisher) {
+        publisher.latchFatal("injected owner std::bad_alloc");
+    }
+
+    static std::string captureDiagnostic(PyWrappedModel& model) {
+        auto* publisher = capturePublisher(model);
+        return publisher ? publisher->diagnostic() : std::string{};
+    }
+
+    static void closeCapture(PyWrappedModel& model) {
+        if (auto* publisher = capturePublisher(model)) {
+            publisher->flushAndClose();
+        }
+    }
 };
 
 namespace {
+
+// Observe real production scopes on the producer only. In particular, never
+// materialize a tensor value from inside a RecordFunction callback.
+class ATenProfilerTestPeer {
+public:
+    ATenProfilerTestPeer() {
+        if (active_ != nullptr) {
+            throw std::runtime_error("nested test ATen observer");
+        }
+        active_ = this;
+        try {
+            handle_ = at::addThreadLocalCallback(
+                at::RecordFunctionCallback(&enter, &exit).needsInputs(true).needsOutputs(true));
+        } catch (...) {
+            active_ = nullptr;
+            throw;
+        }
+    }
+
+    ~ATenProfilerTestPeer() {
+        at::removeCallback(handle_);
+        active_ = nullptr;
+    }
+
+    ATenProfilerTestPeer(const ATenProfilerTestPeer&)            = delete;
+    ATenProfilerTestPeer& operator=(const ATenProfilerTestPeer&) = delete;
+
+    py::dict snapshot() const {
+        if (layout_depth_ != 0) {
+            throw std::runtime_error("layout status observer scope did not close");
+        }
+        py::dict result;
+        result["scopes"]                    = scopes_;
+        result["layout_aten_ops"]           = layout_aten_ops_;
+        result["layout_cuda_int32_inputs"]  = cuda_int32_inputs_;
+        result["layout_cuda_int32_outputs"] = cuda_int32_outputs_;
+        return result;
+    }
+
+private:
+    struct Context: at::ObserverContext {
+        Context(ATenProfilerTestPeer* observer, bool layout_scope): observer(observer), layout_scope(layout_scope) {}
+        ATenProfilerTestPeer* observer;
+        bool                  layout_scope;
+    };
+
+    static bool isCudaStatusTensor(const c10::IValue& value) {
+        if (!value.isTensor()) {
+            return false;
+        }
+        const auto tensor = value.toTensor();
+        return tensor.defined() && tensor.is_cuda() && tensor.scalar_type() == torch::kInt32 && tensor.dim() == 1
+               && tensor.numel() == 1;
+    }
+
+    static std::unique_ptr<at::ObserverContext> enter(const at::RecordFunction& fn) {
+        auto* observer = active_;
+        if (observer == nullptr) {
+            return nullptr;
+        }
+        const char* name = fn.name();
+        if (std::strncmp(name, "py_model.", 9) == 0 || std::strncmp(name, "cuda_graph.", 11) == 0) {
+            ++observer->scopes_[name];
+        }
+        if (std::strcmp(name, "py_model.capture_layout_status") == 0) {
+            ++observer->layout_depth_;
+            return std::make_unique<Context>(observer, true);
+        }
+        if (observer->layout_depth_ == 0 || std::strncmp(name, "aten::", 6) != 0) {
+            return nullptr;
+        }
+        observer->layout_aten_ops_.emplace_back(name);
+        for (const auto& input : fn.inputs()) {
+            observer->cuda_int32_inputs_ += isCudaStatusTensor(input);
+        }
+        return std::make_unique<Context>(observer, false);
+    }
+
+    static void exit(const at::RecordFunction& fn, at::ObserverContext* context) {
+        if (context == nullptr) {
+            return;
+        }
+        auto& observed = *static_cast<Context*>(context);
+        if (observed.layout_scope) {
+            --observed.observer->layout_depth_;
+        } else {
+            for (const auto& output : fn.outputs()) {
+                observed.observer->cuda_int32_outputs_ += isCudaStatusTensor(output);
+            }
+        }
+    }
+
+    inline static thread_local ATenProfilerTestPeer* active_{nullptr};
+    at::CallbackHandle                               handle_{0};
+    size_t                                           layout_depth_{0};
+    size_t                                           cuda_int32_inputs_{0};
+    size_t                                           cuda_int32_outputs_{0};
+    std::map<std::string, size_t>                    scopes_;
+    std::vector<std::string>                         layout_aten_ops_;
+};
 
 constexpr int    kLayerId        = 0;
 constexpr size_t kPhysicalBlocks = 8;
@@ -489,10 +707,12 @@ class TestContextParallelProcessor: public IContextParallelProcessor {
 public:
     explicit TestContextParallelProcessor(const ParallelismConfig& config,
                                           bool                     report_invalid_num_valid_tokens = false,
-                                          bool                     corrupt_restored_width          = false):
+                                          bool                     corrupt_restored_width          = false,
+                                          bool                     position_aware                  = false):
         IContextParallelProcessor(config),
         report_invalid_num_valid_tokens_(report_invalid_num_valid_tokens),
-        corrupt_restored_width_(corrupt_restored_width) {}
+        corrupt_restored_width_(corrupt_restored_width),
+        position_aware_(position_aware) {}
 
     size_t handleOutputs(torch::Tensor& hidden_states,
                          const GptModelInputs&,
@@ -517,17 +737,18 @@ public:
         std::vector<torch::Tensor> rank_chunks;
         rank_chunks.reserve(static_cast<size_t>(parallelism_config_.tp_size));
         for (int64_t rank = 0; rank < parallelism_config_.tp_size; ++rank) {
-            rank_chunks.push_back(hidden_states + rank * local_tokens);
+            rank_chunks.push_back(position_aware_ ? hidden_states + rank * local_tokens : hidden_states);
         }
         auto all_hidden      = torch::cat(rank_chunks, 0);
         auto restore_indices = cp_params.prefill_qkv_restore_indice.narrow(0, 0, expected_tokens);
         hidden_states        = all_hidden.index_select(0, restore_indices);
 
         const auto restored_tokens = static_cast<size_t>(hidden_states.size(0));
-        if (corrupt_restored_width_) {
+        const bool packed_capture  = hidden_states.size(1) > 1;
+        if (corrupt_restored_width_ && packed_capture) {
             hidden_states = hidden_states.narrow(1, 0, hidden_states.size(1) - 1);
         }
-        return report_invalid_num_valid_tokens_ ? restored_tokens - 1 : restored_tokens;
+        return report_invalid_num_valid_tokens_ && packed_capture ? restored_tokens - 1 : restored_tokens;
     }
 
     void handleOutputsLastHidden(torch::Tensor&,
@@ -571,6 +792,7 @@ protected:
 private:
     bool   report_invalid_num_valid_tokens_{false};
     bool   corrupt_restored_width_{false};
+    bool   position_aware_{false};
     size_t handle_outputs_call_count_{0};
 };
 
@@ -650,13 +872,28 @@ Scenario makeCaptureScenario(bool context_parallel, bool publisher_owner, bool f
     scenario.capture_layer_ids            = {0, 1};
     scenario.capture_dtype                = fp8 ? HiddenStateCaptureDtype::FP8_E4M3 : HiddenStateCaptureDtype::BF16;
     if (context_parallel) {
+        scenario.inputs.need_all_hidden_states        = true;
         scenario.parallelism.tp_size                  = 2;
-        scenario.parallelism.tp_rank                  = 0;
+        scenario.parallelism.tp_rank                  = publisher_owner ? 0 : 1;
         scenario.parallelism.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
         scenario.replace_cp_processor                 = true;
     } else if (!publisher_owner) {
         scenario.parallelism.tp_size = 2;
         scenario.parallelism.tp_rank = 1;
+    }
+    return scenario;
+}
+
+Scenario makeFinalNormParityScenario(bool capture_hidden_states) {
+    auto scenario                          = makeCaptureScenario(false, true, false);
+    scenario.hidden_size                   = 2;
+    scenario.install_final_layernorm       = true;
+    scenario.install_lm_head               = true;
+    scenario.inputs.skip_lm_head           = false;
+    scenario.inputs.need_all_hidden_states = true;
+    if (!capture_hidden_states) {
+        scenario.inputs.capture_hidden_states = false;
+        scenario.capture_layer_ids.clear();
     }
     return scenario;
 }
@@ -861,6 +1098,9 @@ Scenario makeScenario(const std::string& name) {
     if (name == "capture_bf16") {
         return makeCaptureScenario(false, true, false);
     }
+    if (name == "final_norm_parity_capture_off" || name == "final_norm_parity_capture_on") {
+        return makeFinalNormParityScenario(name == "final_norm_parity_capture_on");
+    }
     if (name == "capture_explicit_off") {
         auto scenario                         = makeCaptureScenario(false, true, false);
         scenario.inputs.capture_hidden_states = false;
@@ -889,6 +1129,12 @@ Scenario makeScenario(const std::string& name) {
         return scenario;
     }
 
+
+    if (name == "capture_reversed_plan_non_owner") {
+        auto scenario              = makeCaptureScenario(false, false, false);
+        scenario.capture_layer_ids = {1, 0};
+        return scenario;
+    }
     if (name == "capture_non_owner") {
         return makeCaptureScenario(false, false, false);
     }
@@ -902,6 +1148,9 @@ Scenario makeScenario(const std::string& name) {
     }
     if (name == "capture_cp") {
         return makeCaptureScenario(true, true, false);
+    }
+    if (name == "capture_cp_non_owner") {
+        return makeCaptureScenario(true, false, false);
     }
     if (name == "capture_cp_invalid_num_valid_tokens") {
         auto scenario                            = makeCaptureScenario(true, true, false);
@@ -995,11 +1244,12 @@ py::dict serializeResult(const RecordingCacheStore&              store,
     result["pp_intermediates"] = output.pp_intermediates;
     result["mtp_target_hidden_states"] =
         output.mtp_target_hidden_states.defined() ? py::cast(output.mtp_target_hidden_states) : py::none();
+    result["logits"] = output.logits.defined() ? py::cast(output.logits.cpu()) : py::none();
     return result;
 }
 
 // Exercise startup without a CUDA runtime; the Python fixture supplies the store.
-py::dict flushCapturePublisherWithoutClose() {
+py::dict drainCapturePublisherWithoutClose() {
     FakeMetricsReporter         fake_metrics_reporter;
     HiddenStateCapturePublisher publisher(/*layer_count=*/2,
                                           /*hidden_size=*/1,
@@ -1007,10 +1257,16 @@ py::dict flushCapturePublisherWithoutClose() {
                                           torch::kFloat16,
                                           /*owner=*/true,
                                           /*local_rank=*/0,
-                                          fake_metrics_reporter.reporter());
-    publisher.flushPending();
+                                          fake_metrics_reporter.reporter(),
+                                          HiddenStateCaptureLimits{},
+                                          {0, 1});
     py::dict result;
-    result["flushed"] = true;
+    result["drained"] = PyWrappedModelTestPeer::waitCaptureDrain(publisher, std::chrono::seconds(10));
+    // Inspect before destruction invokes the real shutdown flush/close.
+    auto mooncake              = py::module_::import("torchspec.transfer.mooncake");
+    auto stores                = mooncake.attr("EagleMooncakeStore").attr("instances").cast<py::list>();
+    result["flushed_at_drain"] = stores[stores.size() - 1].attr("flushed");
+    result["closed_at_drain"]  = stores[stores.size() - 1].attr("closed");
     return result;
 }
 
@@ -1022,7 +1278,9 @@ py::dict closeCapturePublisherWithoutGil() {
                                           torch::kFloat16,
                                           /*owner=*/true,
                                           /*local_rank=*/0,
-                                          fake_metrics_reporter.reporter());
+                                          fake_metrics_reporter.reporter(),
+                                          HiddenStateCaptureLimits{},
+                                          {0, 1});
     {
         py::gil_scoped_release release;
         publisher.flushAndClose();
@@ -1044,7 +1302,13 @@ py::dict initializeCapturePublisher() {
                                               torch::kFloat16,
                                               /*owner=*/true,
                                               /*local_rank=*/0,
-                                              fake_metrics_reporter.reporter());
+                                              fake_metrics_reporter.reporter(),
+                                              HiddenStateCaptureLimits{},
+                                              {0, 1});
+        if (!PyWrappedModelTestPeer::waitCaptureDrain(publisher, std::chrono::seconds(10))) {
+            throw std::runtime_error("publisher initialization did not finish");
+        }
+        result["error"] = publisher.diagnostic();
         publisher.flushAndClose();
     } catch (const std::exception& error) {
         result["error"] = error.what();
@@ -1124,9 +1388,9 @@ py::list runTpSyncModelInputsScenario(int64_t                                   
 py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
                                              const std::string& scenario_name,
                                              size_t             forward_count,
-                                             bool               ignore_deferred_errors,
                                              bool               capture_only_first_forward,
-                                             bool               skip_first_deferred_error_take,
+                                             py::object         after_forward,
+                                             bool               observe_aten,
                                              bool               owns_py_model) {
     ensureRuntimeInitialized();
 
@@ -1134,6 +1398,8 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
 
     const bool inspect_padding  = scenario_name.rfind("request_padding ", 0) == 0;
     const bool cacheless_warmup = scenario_name == "cacheless_warmup";
+    const bool inspect_final_norm_parity =
+        scenario_name == "final_norm_parity_capture_off" || scenario_name == "final_norm_parity_capture_on";
     auto       scenario         = makeScenario(inspect_padding || cacheless_warmup ? "multi_tag" : scenario_name);
     if (inspect_padding) {
         py_model.attr("requires_sequence_parallel_padding") = true;
@@ -1230,19 +1496,31 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
     HiddenStateCaptureStats    capture_stats;
     size_t                     cp_handle_outputs_calls{0};
     std::vector<torch::Tensor> forward_hidden_states;
-    std::vector<std::string>   deferred_capture_errors;
+    py::list                     forward_logits;
+    std::vector<int64_t>         forward_capture_inflight_samples;
+    std::vector<int64_t>         forward_capture_inflight_bytes;
+    std::vector<std::string>     capture_diagnostics;
+    std::vector<bool>            capture_admissions;
+    HiddenStateCaptureFatalState capture_fatal;
+    ServingDeviceHealthPtr       serving_health;
+    py::list                     all_hidden_layouts;
+    py::list                     aten_profiles;
+    int64_t                      capture_inflight_samples{0};
+    int64_t                      capture_inflight_bytes{0};
+
     forward_hidden_states.reserve(forward_count);
     {
         const bool enable_cache_store =
             scenario_name != "prefill_only_pd_cache_store_disabled";
         PyWrappedModel model(params,
-                             std::move(py_model),
+                             py_model,
                              /*is_prefill_cuda_graph_mode=*/false,
                              /*use_spec_decoding=*/false,
                              DSparkModelRole::NONE,
                              /*allow_cuda_graph=*/true,
                              /*track_cache_store_completion=*/false,
                              enable_cache_store);
+        PyWrappedModelTestPeer::drainCapture(model);  // Deterministic test setup, never a serving barrier.
         if (inspect_padding) {
             const auto padded = PyWrappedModelTestPeer::padInputs(model, scenario.inputs);
             py::dict   result;
@@ -1263,8 +1541,11 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
         }
         TestContextParallelProcessor* test_cp_processor = nullptr;
         if (scenario.replace_cp_processor) {
-            auto processor = std::make_unique<TestContextParallelProcessor>(
-                scenario.parallelism, scenario.report_invalid_num_valid_tokens, scenario.corrupt_restored_width);
+            auto processor =
+                std::make_unique<TestContextParallelProcessor>(scenario.parallelism,
+                                                               scenario.report_invalid_num_valid_tokens,
+                                                               scenario.corrupt_restored_width,
+                                                               py::hasattr(py_model, "position_aware_hidden"));
             test_cp_processor = processor.get();
             PyWrappedModelTestPeer::replaceContextParallelProcessor(model, std::move(processor));
         }
@@ -1281,16 +1562,72 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
                 forward_inputs.request_id = scenario.inputs.request_id.clone().pin_memory();
                 forward_inputs.request_id.add_(static_cast<int64_t>(i) * 1000);
             }
-            output = model.forward(forward_inputs);
-            if (!(skip_first_deferred_error_take && i == 0)) {
-                if (auto capture_error = model.takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
-                    if (!ignore_deferred_errors) {
-                        throw std::runtime_error(*capture_error);
+            std::vector<HiddenStateCaptureReservationPtr> reservations;
+            bool                                          admitted = false;
+            if (forward_inputs.capture_hidden_states && scenario.parallelism.tp_rank == 0
+                && forward_inputs.request_id.defined() && forward_inputs.input_lengths.defined()) {
+                const auto request_ids = forward_inputs.request_id.layout() == torch::kStrided ?
+                                             forward_inputs.request_id.cpu().contiguous() :
+                                             forward_inputs.request_id;
+                const auto lengths     = forward_inputs.input_lengths.cpu().contiguous();
+                // This direct-model harness supplies the synchronized capture
+                // bit explicitly, including intentional bad/stale-admission
+                // cases. Production gather sets it only after admission.
+                admitted = request_ids.layout() == torch::kStrided && request_ids.numel() == lengths.numel()
+                           && request_ids.numel() > 0;
+                if (admitted) {
+                    std::unordered_set<int64_t> seen;
+                    for (int64_t request = 0; request < request_ids.numel(); ++request) {
+                        const auto id = request_ids.data_ptr<int64_t>()[request];
+                        if (id >= 0 && seen.insert(id).second) {
+                            auto reservation =
+                                model.tryReserveHiddenStateCapture(id, lengths.data_ptr<int32_t>()[request]);
+                            const bool active =
+                                reservation.ok() && reservation.value() && reservation.value()->active();
+                            admitted = active && admitted;
+                            if (active) {
+                                reservations.push_back(std::move(reservation.value()));
+                            }
+                        } else {
+                            admitted = false;
+                        }
                     }
-                    deferred_capture_errors.push_back(*capture_error);
                 }
             }
+            capture_admissions.push_back(admitted);
+            {
+                std::optional<ATenProfilerTestPeer> observer;
+                if (observe_aten) {
+                    observer.emplace();
+                }
+                output = model.forward(forward_inputs);
+                if (observer) {
+                    aten_profiles.append(observer->snapshot());
+                }
+            }
+            if (!after_forward.is_none()) {
+                after_forward(i);
+            }
+            PyWrappedModelTestPeer::drainCapture(model);
+            capture_diagnostics.push_back(PyWrappedModelTestPeer::captureDiagnostic(model));
+            capture_fatal = PyWrappedModelTestPeer::captureFatalState(model);
+            forward_logits.append(output.logits.defined() ? py::cast(output.logits.detach().cpu()) : py::none());
+            if (auto* publisher = PyWrappedModelTestPeer::capturePublisher(model)) {
+                forward_capture_inflight_samples.push_back(publisher->inflightSamples());
+                forward_capture_inflight_bytes.push_back(publisher->inflightBytes());
+            }
             if (output.all_hidden_states.defined()) {
+                if (inspect_final_norm_parity) {
+                    // Snapshot the device layout before .cpu() can densify a strided output.
+                    py::dict layout;
+                    layout["sizes"]          = output.all_hidden_states.sizes().vec();
+                    layout["strides"]        = output.all_hidden_states.strides().vec();
+                    layout["storage_offset"] = output.all_hidden_states.storage_offset();
+                    layout["is_cuda"]        = output.all_hidden_states.is_cuda();
+                    layout["is_contiguous"]  = output.all_hidden_states.is_contiguous();
+                    layout["is_dense"]       = output.all_hidden_states.is_non_overlapping_and_dense();
+                    all_hidden_layouts.append(std::move(layout));
+                }
                 forward_hidden_states.push_back(output.all_hidden_states.detach().cpu());
             } else {
                 forward_hidden_states.emplace_back();
@@ -1302,13 +1639,26 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
             scenario.inputs.prefix_lengths = pinnedTensor({0, 0, 0}, {3});
             (void)model.forward(scenario.inputs);
         }
-        capture_stats = model.hiddenStateCaptureStats();
+        PyWrappedModelTestPeer::closeCapture(model);
+        capture_stats  = PyWrappedModelTestPeer::captureStats(model);
+        capture_fatal  = PyWrappedModelTestPeer::captureFatalState(model);
+        serving_health = model.servingDeviceHealth();
+        if (auto* publisher = PyWrappedModelTestPeer::capturePublisher(model)) {
+            capture_inflight_samples = publisher->inflightSamples();
+            capture_inflight_bytes   = publisher->inflightBytes();
+        }
         if (test_cp_processor != nullptr) {
             cp_handle_outputs_calls = test_cp_processor->handleOutputsCallCount();
         }
     }
 
     auto result                    = serializeResult(*cache_store, scenario.base_addresses, output);
+    result["submitted_capture_request_ids"] = output.submitted_capture_request_ids;
+    if (inspect_final_norm_parity) {
+        result["all_hidden_layouts"] = std::move(all_hidden_layouts);
+        result["selected_hidden_states"] =
+            output.hidden_states.defined() ? py::cast(output.hidden_states.detach().cpu()) : py::none();
+    }
     auto capture_metrics           = fake_metrics_reporter.snapshotHiddenStateCaptureMetrics();
     result["capture_metrics"]      = capture_metrics[0];
     result["capture_metric_types"] = capture_metrics[1];
@@ -1321,10 +1671,22 @@ py::dict runPyWrappedModelCacheStoreScenario(py::object         py_model,
         }
     }
     result["forward_hidden_states"]          = std::move(serialized_forward_hidden_states);
-    result["deferred_capture_errors"]        = std::move(deferred_capture_errors);
+    result["forward_logits"]                   = std::move(forward_logits);
+    result["forward_capture_inflight_samples"] = std::move(forward_capture_inflight_samples);
+    result["forward_capture_inflight_bytes"]   = std::move(forward_capture_inflight_bytes);
+
+    result["tp_rank"]                        = scenario.parallelism.tp_rank;
+    result["capture_diagnostics"]            = std::move(capture_diagnostics);
+    result["capture_admissions"]             = std::move(capture_admissions);
+    result["serving_healthy"]                = !serving_health || serving_health->healthy();
+    result["capture_fatal"]                  = capture_fatal.failed;
+    result["capture_fatal_message"]          = capture_fatal.message;
     result["capture_failure_count"]          = py::int_(capture_stats.failure_count);
     result["capture_broken_rejection_count"] = py::int_(capture_stats.broken_rejection_count);
     result["cp_handle_outputs_calls"]        = py::int_(cp_handle_outputs_calls);
+    result["aten_profiles"]                  = std::move(aten_profiles);
+    result["capture_inflight_samples"]       = capture_inflight_samples;
+    result["capture_inflight_bytes"]         = capture_inflight_bytes;
     return result;
 }
 
@@ -1478,15 +1840,44 @@ py::dict runGenerationPrefillCaptureScenario(py::object                         
                                      config.group("full").seqSizePerBlock(),
                                      config.group("full").kvBlockStrideBytes());
             inputs.combo_tokens.add_(static_cast<int32_t>(i));
+            inputs.combo_position_ids =
+                pinnedTensor(i % 2 == 0 ? std::vector<int32_t>{0, 1, 2} : std::vector<int32_t>{2, 1, 0}, {3});
             inputs.pd_separation         = false;
             inputs.skip_lm_head          = forward_flags[i].first;
             inputs.capture_hidden_states = forward_flags[i].second;
-            const auto calls_before      = py_model.attr("forward_calls").cast<int64_t>();
-            auto       output            = model.forward(inputs);
-            if (auto error = model.takeDeferredHiddenStateCaptureError(); error.has_value()) {
-                throw std::runtime_error(*error);
+            std::vector<HiddenStateCaptureReservationPtr> reservations;
+            if (inputs.capture_hidden_states) {
+                const auto request_ids = inputs.request_id.cpu().contiguous();
+                const auto lengths     = inputs.input_lengths.cpu().contiguous();
+                for (int64_t request = 0; request < request_ids.numel(); ++request) {
+                    auto reservation = model.tryReserveHiddenStateCapture(request_ids.data_ptr<int64_t>()[request],
+                                                                          lengths.data_ptr<int32_t>()[request]);
+                    if (!reservation.ok() || !reservation.value() || !reservation.value()->active()) {
+                        inputs.capture_hidden_states = false;
+                        break;
+                    }
+                    reservations.push_back(std::move(reservation.value()));
+                }
             }
-            py::dict forward;
+            const auto calls_before      = py_model.attr("forward_calls").cast<int64_t>();
+            GptModelOutputs output;
+            py::dict        forward;
+            {
+                ATenProfilerTestPeer observer;
+                model.prepareAttentionInputs(inputs);
+                forward["prepared_after_prepare"]           = PyWrappedModelTestPeer::attentionInputsPrepared(model);
+                forward["attention_metadata_after_prepare"] = PyWrappedModelTestPeer::preparedAttentionMetadata(model);
+                // Use a new table after fencing the prepare copy. A skipped refresh
+                // must not pass through an aliased host tensor or an H2D race.
+                inputs.kv_cache_kernel_block_id = pinnedTensor({static_cast<int32_t>(i + 1)}, {1, 1, 1});
+                model.updateKVCacheKernelBlockId(inputs);
+                forward["prepared_after_update"]  = PyWrappedModelTestPeer::attentionInputsPrepared(model);
+                forward["attention_metadata"]     = PyWrappedModelTestPeer::preparedAttentionMetadata(model);
+                output                            = model.forward(inputs);
+                forward["prepared_after_forward"] = PyWrappedModelTestPeer::attentionInputsPrepared(model);
+                forward["aten_profile"]           = observer.snapshot();
+            }
+            PyWrappedModelTestPeer::drainCapture(model);
             forward["python_forward_calls"] = py_model.attr("forward_calls").cast<int64_t>() - calls_before;
             forward["replayed"] =
                 output.generation_prefill_cuda_graph_status == GenerationPrefillCudaGraphStatus::REPLAYED;
@@ -1930,7 +2321,97 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("python_norm"),
           py::arg("compact_output") = false);
     m.def("run_tp_sync_cache_rows", &rtp_llm::test::runTpSyncCacheRows);
-    m.def("flush_capture_publisher_without_close", &rtp_llm::test::flushCapturePublisherWithoutClose);
+    using Publisher   = rtp_llm::HiddenStateCapturePublisher;
+    using Reservation = rtp_llm::HiddenStateCaptureReservation;
+    using Peer        = rtp_llm::test::PyWrappedModelTestPeer;
+    py::class_<Reservation, rtp_llm::HiddenStateCaptureReservationPtr>(m, "CaptureReservation")
+        .def("cancel", &Reservation::cancel, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("active", &Reservation::active);
+    using Admission = rtp_llm::HiddenStateCaptureAdmissionResult;
+    py::class_<Admission>(m, "CaptureAdmission")
+        .def_property_readonly("ok", &Admission::ok)
+        .def_property_readonly("code", [](const Admission& result) { return static_cast<int>(result.status().code()); })
+        .def_property_readonly("message", [](const Admission& result) { return result.status().ToString(); })
+        .def_property_readonly("reservation", [](const Admission& result) { return result.value(); });
+    py::class_<Publisher>(m, "CapturePublisher")
+        .def(py::init([](int64_t                     samples,
+                         int64_t                     bytes,
+                         int64_t                     tokens,
+                         int64_t                     batches,
+                         const std::string&          model_dtype,
+                         bool                        fp8,
+                         const std::vector<int64_t>& layer_ids,
+                         int64_t                     poll_interval_ms,
+                         bool                        owner) {
+                 rtp_llm::HiddenStateCaptureLimits limits{samples, bytes, tokens, batches, poll_interval_ms};
+                 auto                              dtype = torch::kFloat16;
+                 if (model_dtype == "bfloat16")
+                     dtype = torch::kBFloat16;
+                 else if (model_dtype == "float32")
+                     dtype = torch::kFloat32;
+                 else if (model_dtype == "float64")
+                     dtype = torch::kFloat64;
+                 else if (model_dtype != "float16")
+                     throw std::invalid_argument("unsupported test model dtype");
+                 return std::make_unique<Publisher>(2,
+                                                    1,
+                                                    fp8 ? rtp_llm::HiddenStateCaptureDtype::FP8_E4M3 :
+                                                          rtp_llm::HiddenStateCaptureDtype::BF16,
+                                                    dtype,
+                                                    owner,
+                                                    0,
+                                                    nullptr,
+                                                    limits,
+                                                    layer_ids);
+             }),
+             py::arg("samples")          = 64,
+             py::arg("bytes")            = 1073741824,
+             py::arg("tokens")           = 131072,
+             py::arg("batches")          = 8,
+             py::arg("model_dtype")      = "float16",
+             py::arg("fp8")              = false,
+             py::arg("layer_ids")        = std::vector<int64_t>{0, 1},
+             py::arg("poll_interval_ms") = 1000,
+             py::arg("owner")            = true)
+        .def("runtime_boundary",
+             &Peer::captureRuntimeBoundary,
+             py::arg("domain"),
+             py::arg("code"),
+             py::arg("resource_device") = 0,
+             py::arg("current_device")  = 0,
+             py::arg("get_code")        = 0,
+             py::arg("operation")       = static_cast<int>(rtp_llm::DeviceRuntimeOperation::STREAM_QUERY))
+        .def("latch_owner_failure", &Peer::latchOwnerFailure, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("serving_healthy",
+                               [](const Publisher& publisher) {
+                                   py::gil_scoped_release release;
+                                   return publisher.servingDeviceHealth()->healthy();
+                               })
+        .def("poll", &Peer::pollCapture)
+        .def("reserve", &Publisher::tryReserve)
+        .def("submit", [](Publisher& publisher, torch::Tensor packed, const torch::Tensor& ids,
+                          const torch::Tensor& lengths, const torch::Tensor& requests,
+                          int64_t rows, const std::string& context) {
+            std::unordered_set<int64_t> submitted;
+            const bool accepted = publisher.trySubmit(std::move(packed), ids, lengths, requests, rows, context, &submitted);
+            RTP_LLM_CHECK_WITH_INFO(accepted == !submitted.empty(), "capture receipt disagrees with submission result");
+            return submitted;
+        })
+        .def(
+            "drain",
+            [](Publisher& publisher, int64_t timeout_ms) {
+                if (timeout_ms < 0) {
+                    throw std::invalid_argument("capture drain timeout must be nonnegative");
+                }
+                return Peer::waitCaptureDrain(publisher, std::chrono::milliseconds(timeout_ms));
+            },
+            py::arg("timeout_ms") = 10000)
+        .def("close", &Publisher::flushAndClose)
+        .def_property_readonly("inflight_samples", &Publisher::inflightSamples)
+        .def_property_readonly("inflight_bytes", &Publisher::inflightBytes)
+        .def_property_readonly("diagnostic", &Publisher::diagnostic)
+        .def_property_readonly("fatal", [](const Publisher& publisher) { return publisher.fatalState().failed; });
+    m.def("drain_capture_publisher_without_close", &rtp_llm::test::drainCapturePublisherWithoutClose);
     m.def("close_capture_publisher_without_gil", &rtp_llm::test::closeCapturePublisherWithoutGil);
     m.def("initialize_capture_publisher", &rtp_llm::test::initializeCapturePublisher);
     m.def("run_tp_sync_model_inputs_scenario",
@@ -1947,9 +2428,9 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           py::arg("py_model"),
           py::arg("scenario_name"),
           py::arg("forward_count")                  = 1,
-          py::arg("ignore_deferred_errors")         = false,
           py::arg("capture_only_first_forward")     = false,
-          py::arg("skip_first_deferred_error_take") = false,
+          py::arg("after_forward")                  = py::none(),
+          py::arg("observe_aten")                   = false,
           py::arg("owns_py_model")                  = true);
     m.def("run_dirty_generation_prefill_capture_scenario",
           &rtp_llm::test::runDirtyGenerationPrefillCaptureScenario,

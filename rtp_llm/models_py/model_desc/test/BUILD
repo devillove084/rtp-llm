@@ -140,6 +140,13 @@ py_test(
 )
 
 py_test(
+    name = "kimi_k3_capture_control_flow_test",
+    srcs = ["kimi_k3_capture_control_flow_test.py"],
+    data = ["//rtp_llm/models_py:kimi_k3_capture_control_flow_test_sources"],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
     name = "hidden_state_capture_test",
     srcs = ["hidden_state_capture_test.py"],
     deps = py_test_deps + [

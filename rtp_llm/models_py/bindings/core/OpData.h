@@ -17,6 +17,7 @@
 #include <torch/python.h>
 #include <ATen/Generator.h>
 #include <type_traits>
+#include <unordered_set>
 
 namespace rtp_llm {
 
@@ -188,6 +189,9 @@ struct GptModelOutputs {
 
     /** Downstream activations from a non-last target stage. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+
+    // Owner-local receipt for this target prefill only. Submission is not a remote PUT acknowledgement.
+    std::unordered_set<int64_t> submitted_capture_request_ids;
 };
 
 struct CopyParams {

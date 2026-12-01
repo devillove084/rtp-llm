@@ -10,6 +10,8 @@ from rtp_llm.models_py.triton_kernels.mla.page_rr import (
     _prepare_prefill_metadata,
 )
 
+from .mla_page_rr_cache_gather import PageRRTableCapacityError
+
 
 class PageRRMlaMetadata:
     """Shared Page-RR layout with eager Prefill and graph-stable Decode entry points.
@@ -97,7 +99,7 @@ class PageRRMlaMetadata:
         required_pages = (max_pages + self.cp_size - 1 - self.cp_rank) // self.cp_size
         required_pages *= self.page_size // self.kernel_page_size
         if required_pages > table.shape[1]:
-            raise RuntimeError(
+            raise PageRRTableCapacityError(
                 "MLA page-RR sequence exceeds the rank-local block table: "
                 f"required_kernel_pages={required_pages} width={table.shape[1]} "
                 f"shard_size={self.cp_size} shard_rank={self.cp_rank}"

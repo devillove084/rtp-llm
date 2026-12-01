@@ -60,6 +60,31 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
+// Construct only after a successful claim. Streams outlive their guards; batch
+// storage is reserved before claiming so guard installation cannot allocate.
+class SchedulerAdmissionGuard {
+public:
+    SchedulerAdmissionGuard() noexcept: stream_(nullptr) {}
+    explicit SchedulerAdmissionGuard(GenerateStream& stream) noexcept: stream_(&stream) {}
+    SchedulerAdmissionGuard(const SchedulerAdmissionGuard&)            = delete;
+    SchedulerAdmissionGuard& operator=(const SchedulerAdmissionGuard&) = delete;
+    SchedulerAdmissionGuard(SchedulerAdmissionGuard&& other) noexcept: stream_(other.stream_) {
+        other.stream_ = nullptr;
+    }
+    ~SchedulerAdmissionGuard() noexcept {
+        if (stream_) {
+            stream_->rejectSchedulerAdmission();
+        }
+    }
+    void handoff() noexcept {
+        stream_->finishSchedulerAdmission(true);
+        stream_ = nullptr;
+    }
+
+private:
+    GenerateStream* stream_;
+};
+
 // 释放glibc缓存的host内存，将其归还给操作系统
 // 在模型加载完成后调用，可以显著减少常驻内存占用
 void releaseHostMemoryCache() {
@@ -315,6 +340,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
+    serving_device_health_ = executor_->servingDeviceHealth();
 
     RTP_LLM_LOG_INFO("create normal executor done");
 
@@ -827,7 +853,12 @@ std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_ne
     auto fake_input                             = makeFakeInput(1);
     fake_input->generate_config->max_new_tokens = max_new_tokens;
     fake_input->fake_query                      = true;
-    auto stream                                 = makeStream(fake_input);
+    // Internal DP alignment work is not a new external admission. Do not route
+    // it through makeStream/createStream's health gate, and do not authorize
+    // external callers to bypass that gate merely by setting fake_query.
+    auto stream = std::make_shared<NormalGenerateStream>(
+        fake_input, model_config_, runtime_config, resource_context_, metrics_reporter_);
+    stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
     stream->setIsFakeStream(true);
     stream->setMetricsReporter(nullptr);
     stream->fakeInitKVBlock();
@@ -1147,9 +1178,20 @@ absl::Status NormalEngine::startLoop() {
 }
 
 absl::Status NormalEngine::stop() {
+    // Release before serializing stop: a concurrent stopper or async worker may
+    // need the GIL to finish draining/destruction. Reacquire only after unlocking.
+    std::optional<py::gil_scoped_release> release;
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release.emplace();
+    }
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
     /** RPC shutdown releases the executor; the destructor can call stop again. */
     if (!executor_) {
         return absl::OkStatus();
+    }
+    {
+        std::lock_guard<std::mutex> lock(capture_admission_mutex_);
+        capture_admission_closed_ = true;
     }
     RTP_LLM_LOG_INFO("stop normal engine");
     running_ = false;
@@ -1163,8 +1205,14 @@ absl::Status NormalEngine::stop() {
     // streams later in finalizeStop(), after the executor has drained.
     const auto release_status = scheduler_->stop();
     scheduler_->finalizeCancelledStreams();
-    // Join the async dispatch runner and release the dispatcher-owned worker pool.
-    executor_.reset();
+    std::unique_ptr<Executor> executor;
+    {
+        std::lock_guard<std::mutex> lock(capture_admission_mutex_);
+        executor = std::move(executor_);
+    }
+    // Destruction joins async workers and may acquire the GIL. Keep it on the
+    // stop thread, outside the admission lock, with subsequent admissions disabled.
+    executor.reset();
     const auto finalize_status = scheduler_->finalizeStop();
     if (!finalize_status.ok()) {
         RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
@@ -1212,6 +1260,42 @@ absl::Status NormalEngine::trySaveStepError() const {
     return absl::UnimplementedError("can not save yet!");
 }
 
+ErrorInfo NormalEngine::checkHealth() const {
+    if (!serving_device_health_ || serving_device_health_->healthy()) {
+        return ErrorInfo::OkStatus();
+    }
+    return ErrorInfo(ErrorCode::SERVICE_UNHEALTHY, "local serving device context is unavailable");
+}
+
+bool NormalEngine::rejectUnhealthyStream(const GenerateStreamPtr& stream) const {
+    if (stream->schedulerAdmission() != GenerateStream::SchedulerAdmission::CLAIMED) {
+        return false;
+    }
+    const auto health = checkHealth();
+    if (health.ok()) {
+        return false;
+    }
+    if (!stream->hasError()) {
+        stream->reportError(health.code(), health.ToString());
+    }
+    // This is still a new admission, not a queued/inflight stream. Return any
+    // externally allocated KV and reservation without replacing prior errors.
+    stream->rejectSchedulerAdmission();
+    return true;
+}
+
+std::shared_ptr<GenerateStream> NormalEngine::createErrorStream(const std::shared_ptr<GenerateInput>& input,
+                                                                const ErrorInfo&                      error) {
+    auto safe_input             = std::make_shared<GenerateInput>(*input);
+    auto safe_config            = std::make_shared<GenerateConfig>();
+    safe_config->max_new_tokens = 1;
+    safe_input->generate_config = std::move(safe_config);
+    auto stream                 = std::make_shared<NormalGenerateStream>(
+        safe_input, model_config_, runtime_config, resource_context_, metrics_reporter_);
+    stream->reportError(error.code(), error.ToString());
+    return stream;
+}
+
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
         return false;
@@ -1236,6 +1320,10 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
             return false;
         }
     }
+    if (stream->generateConfig()->requiresHiddenStateCaptureAdmission() && !stream->hasHiddenStateCaptureReservation()) {
+        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "required hidden-state capture has no active reservation");
+        return false;
+    }
     if (pd_sep_config.role_type != RoleType::DECODE || !is_prefill_only) {
         return true;
     }
@@ -1244,19 +1332,25 @@ bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) 
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr<GenerateInput>& input) {
+    const auto health = checkHealth();
     try {
-        input->generate_config->validatePrefillOnly();
+        // Preserve the native scoring normalization before logprobs validation,
+        // but never mutate an unhealthy request's configuration.
+        auto validate = [](GenerateConfig& config) {
+            config.validatePrefillOnly();
+            config.validateLogprobs();
+        };
+        if (health.ok()) {
+            validate(*input->generate_config);
+        } else {
+            auto config = *input->generate_config;
+            validate(config);
+        }
     } catch (const std::invalid_argument& error) {
-        // Keep invalid request handling on the stream error path instead of exposing
-        // validation exceptions to direct engine callers or RPC adapters.
-        auto safe_input             = std::make_shared<GenerateInput>(*input);
-        auto safe_config            = std::make_shared<GenerateConfig>(*input->generate_config);
-        safe_config->max_new_tokens = 1;
-        safe_input->generate_config = std::move(safe_config);
-        auto stream                 = std::make_shared<NormalGenerateStream>(
-            safe_input, model_config_, runtime_config, resource_context_, metrics_reporter_);
-        stream->reportError(ErrorCode::INVALID_PARAMS, error.what());
-        return stream;
+        return createErrorStream(input, ErrorInfo(ErrorCode::INVALID_PARAMS, error.what()));
+    }
+    if (!health.ok()) {
+        return createErrorStream(input, health);
     }
 
     ErrorInfo selection_error;
@@ -1273,11 +1367,13 @@ std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr
                 input->custom_output_token_position = position;
             }
         } catch (const py::error_already_set& error) {
-            // ValueError is the selector's input-rejection contract; other Python errors are execution failures.
-            selection_error =
-                ErrorInfo(error.matches(PyExc_ValueError) ? ErrorCode::INVALID_PARAMS : ErrorCode::EXECUTION_EXCEPTION,
-                          error.what());
-        } catch (const std::exception& error) {
+            // Only ValueError is an input rejection. In particular, pybind turns
+            // C++ bad_alloc into MemoryError; it must not become a request error.
+            if (!error.matches(PyExc_ValueError)) {
+                throw;
+            }
+            selection_error = ErrorInfo(ErrorCode::INVALID_PARAMS, error.what());
+        } catch (const py::cast_error& error) {
             selection_error = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, error.what());
         }
     }
@@ -1286,27 +1382,128 @@ std::shared_ptr<GenerateStream> NormalEngine::createStream(const std::shared_ptr
     if (selection_error.hasError()) {
         stream->reportError(selection_error.code(), selection_error.ToString());
     }
+
+    // Only zero-token explicit opt-in requires admission. Ordinary generation
+    // and legacy bare-zero prefill keep their best-effort serving contract.
+    const auto& config          = *stream->generateConfig();
+    const auto  reject_required = [&](ErrorCode code, const std::string& message) {
+        if (config.requiresHiddenStateCaptureAdmission() && !stream->hasError()) {
+            stream->cancelHiddenStateCapture();
+            stream->reportError(code, message);
+        }
+    };
+    if (stream->hasError() || (!config.capture_hidden_states && !config.isPrefillOnly())) {
+        return stream;
+    }
+    if (pd_sep_config.role_type != RoleType::PREFILL && pd_sep_config.role_type != RoleType::PDFUSION) {
+        reject_required(ErrorCode::INVALID_PARAMS, "required hidden-state capture needs a target prefill role");
+        return stream;
+    }
+    if (model_config_.hidden_state_capture_layer_ids.empty()) {
+        reject_required(ErrorCode::EXECUTION_EXCEPTION, "required hidden-state capture is not configured");
+        return stream;
+    }
+    if (config.capture_hidden_states && config.reuse_cache) {
+        reject_required(ErrorCode::INVALID_PARAMS, "required hidden-state capture conflicts with reuse_cache");
+        RTP_LLM_LOG_WARNING(
+            "skip hidden-state capture for request %ld: capture_hidden_states conflicts with reuse_cache",
+            stream->streamId());
+        return stream;
+    }
+    if (!stream->isHiddenStateCaptureCandidate()) {
+        reject_required(ErrorCode::INVALID_PARAMS,
+                        "request is ineligible for required full-context hidden-state capture");
+        return stream;
+    }
+    const int64_t request_id = stream->streamId();
+    // TP0 owns the publisher quota. Other TP ranks install a logical marker so
+    // the gather gate has identical request semantics on every rank; the
+    // synchronized model-input capture bit still follows TP0's real admission.
+    HiddenStateCaptureReservationPtr reservation;
+    // Recoverable admission failures use ErrorResult. Do not turn unclassified
+    // executor/runtime exceptions (including device fatal and bad_alloc) into success.
+    {
+        std::lock_guard<std::mutex> lock(capture_admission_mutex_);
+        if (!executor_ || capture_admission_closed_) {
+            reject_required(ErrorCode::CANCELLED, "hidden-state capture executor has stopped");
+        } else if (parallelism_config.tp_rank != 0) {
+            reservation = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+        } else {
+            auto admission = executor_->tryReserveHiddenStateCapture(request_id, stream->inputLength());
+            if (!admission.ok()) {
+                reject_required(admission.status().code(), admission.status().ToString());
+            } else {
+                reservation = std::move(admission.value());
+                if (!reservation || !reservation->active()) {
+                    reject_required(ErrorCode::EXECUTION_EXCEPTION,
+                                    "hidden-state capture admission returned no active reservation");
+                }
+            }
+        }
+    }
+    stream->setHiddenStateCaptureReservation(std::move(reservation));
     return stream;
+}
+
+bool NormalEngine::claimSchedulerAdmission(GenerateStreamPtr& stream) {
+    if (stream->tryClaimSchedulerAdmission()) {
+        return true;
+    }
+    if (stream->schedulerAdmission() == GenerateStream::SchedulerAdmission::REJECTED && stream->hasError()) {
+        return false;
+    }
+    // The scheduler may still own the original, even when its state is WAITING.
+    auto error = stream->statusInfo();
+    if (error.ok()) {
+        error = checkHealth();
+    }
+    if (error.ok()) {
+        error = ErrorInfo(ErrorCode::INVALID_PARAMS, "stream has already entered scheduler admission");
+    }
+    stream = createErrorStream(stream->generateInput(), error);
+    stream->tryClaimSchedulerAdmission();
+    stream->rejectSchedulerAdmission();
+    return false;
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::makeStream(const std::shared_ptr<GenerateInput>& input) {
     auto stream = createStream(input);
+    // DecodeRpcServer allocates the destination KV table before enqueue/P-D handoff.
     stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-    (void)validateStreamForScheduling(stream);
+    if (!validateStreamForScheduling(stream)) {
+        stream->cancelHiddenStateCapture();
+    }
     return stream;
 }
 
 void NormalEngine::enqueue(std::shared_ptr<GenerateStream>& stream) {
-    stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-    if (!validateStreamForScheduling(stream)) {
-        stream->finishWithoutGenerate();
+    if (!claimSchedulerAdmission(stream)) {
         return;
     }
+    SchedulerAdmissionGuard admission(*stream);
+    if (rejectUnhealthyStream(stream)) {
+        return;
+    }
+    stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
+    if (!validateStreamForScheduling(stream)) {
+        stream->rejectSchedulerAdmission();
+        return;
+    }
+    // A latch after this final check races an already admitted request. Do not
+    // cancel queued work or alter the engine's TP/DP execution schedule.
+    if (rejectUnhealthyStream(stream)) {
+        return;
+    }
+    admission.handoff();
     const auto status = scheduler_->enqueue(stream);
     if (!status.ok()) {
-        stream->reportError(ErrorCode::EXECUTION_EXCEPTION, status.ToString());
-        stream->finishWithoutGenerate();
+        if (!stream->hasError()) {
+            stream->reportError(ErrorCode::EXECUTION_EXCEPTION, status.ToString());
+        }
+        stream->rejectSchedulerAdmission(/*after_handoff=*/true);
     }
+    // If enqueue throws with ambiguous acceptance, keep HANDED_OFF: a later
+    // resubmission must not reclaim resources the scheduler may already own.
 }
 
 std::shared_ptr<GenerateStream> NormalEngine::enqueue(const std::shared_ptr<GenerateInput>& input) {
@@ -1318,15 +1515,33 @@ std::shared_ptr<GenerateStream> NormalEngine::enqueue(const std::shared_ptr<Gene
 std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
 NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) {
     std::vector<GenerateStreamPtr> streams;
+    streams.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        streams.push_back(createStream(input));
+    }
+    return enqueuePreparedGroup(std::move(streams));
+}
+
+std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<GenerateStreamPtr>& streams) {
+    return enqueuePreparedGroup(streams).second;
+}
+
+std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+NormalEngine::enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams) {
     std::vector<GenerateStreamPtr> schedulable_streams;
     std::vector<size_t>            schedulable_indexes;
-    streams.reserve(inputs.size());
-    schedulable_streams.reserve(inputs.size());
-    schedulable_indexes.reserve(inputs.size());
-    for (auto& inp : inputs) {
-        auto stream = createStream(inp);
-        stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
-        streams.push_back(stream);
+    // Declared after streams: rollback runs while every claimed object is alive.
+    std::vector<SchedulerAdmissionGuard> admissions;
+    admissions.reserve(streams.size());
+    schedulable_streams.reserve(streams.size());
+    schedulable_indexes.reserve(streams.size());
+    for (auto& stream : streams) {
+        if (claimSchedulerAdmission(stream)) {
+            admissions.emplace_back(*stream);
+            stream->setReserveStep(reserveStepForStream(stream->generateConfig()->isPrefillOnly()));
+        } else {
+            admissions.emplace_back();
+        }
     }
 
     std::vector<GenerateStreamPtr> streams_for_mode_check;
@@ -1342,6 +1557,7 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
             if (!stream->hasError()) {
                 stream->reportError(ErrorCode::INVALID_PARAMS, kMixedForceBatchGroupError);
             }
+            stream->rejectSchedulerAdmission();
         }
         return {std::vector<bool>(streams.size(), false), std::move(streams)};
     }
@@ -1350,22 +1566,34 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
         if (validateStreamForScheduling(streams[i])) {
             schedulable_indexes.push_back(i);
             schedulable_streams.push_back(streams[i]);
+        } else {
+            streams[i]->rejectSchedulerAdmission();
         }
     }
 
-    auto              schedulable_result = scheduler_->enqueueGroup(schedulable_streams);
     std::vector<bool> enqueue_successes(streams.size(), false);
+    // One final batch admission gate; no scheduler call for an empty/rejected
+    // group. As for enqueue(), a subsequent latch does not revoke admission.
+    if (!checkHealth().ok()) {
+        for (const auto& stream : streams) {
+            rejectUnhealthyStream(stream);
+        }
+        return {std::move(enqueue_successes), std::move(streams)};
+    }
+    if (schedulable_streams.empty()) {
+        return {std::move(enqueue_successes), std::move(streams)};
+    }
+    for (const auto index : schedulable_indexes) {
+        admissions[index].handoff();
+    }
+    auto schedulable_result = scheduler_->enqueueGroup(schedulable_streams);
     for (size_t i = 0; i < schedulable_indexes.size(); ++i) {
         enqueue_successes[schedulable_indexes[i]] = schedulable_result.first[i];
+        if (!schedulable_result.first[i]) {
+            schedulable_streams[i]->rejectSchedulerAdmission(/*after_handoff=*/true);
+        }
     }
     return {std::move(enqueue_successes), std::move(streams)};
-}
-
-std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<GenerateStreamPtr>& streams) {
-    for (const auto& stream : streams) {
-        stream->setReserveStep(reserve_step_);
-    }
-    return scheduler_->enqueueGroup(streams).second;
 }
 
 absl::Status NormalEngine::step() try {

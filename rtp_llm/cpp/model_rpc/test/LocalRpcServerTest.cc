@@ -21,6 +21,7 @@
 
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
+#include "rtp_llm/cpp/model_rpc/PDCancelRegistry.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include "rtp_llm/cpp/model_rpc/RpcServerRuntimeMeta.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
@@ -125,6 +126,8 @@ public:
     std::future<void> cancellationChecked() {
         return cancellation_checked_.get_future();
     }
+
+    using LocalRpcServer::serializeErrorMsg;
 
     void setEngineForTest(const std::shared_ptr<EngineBase>& engine) {
         engine_ = engine;
@@ -302,6 +305,99 @@ TEST_F(WorkerStatusRpcTest, AppliesKvBudgetOnlyToSelectedFifoScheduler) {
         config.max_batch_tokens_size                     = 262144;
         config.max_batch_kv_len                          = 16384;
         EXPECT_EQ(workerStatus().max_batch_tokens_size(), scheduler.reported);
+    }
+}
+
+class HealthTestEngine: public FailingEngine {
+public:
+    HealthTestEngine(): FailingEngine(EngineFailureMode::REJECT_ALL) {}
+
+    ErrorInfo checkHealth() const override {
+        return health;
+    }
+    ErrorInfo health;
+};
+
+TEST_F(WorkerStatusRpcTest, UnhealthyEngineKeepsCapacityButClearsAlive) {
+    auto failing = std::make_shared<HealthTestEngine>();
+    failing->cache_status = engine_->cache_status;
+    server_.setEngineForTest(failing);
+    const auto before = workerStatus();
+    ASSERT_TRUE(before.alive());
+    failing->health = ErrorInfo(ErrorCode::SERVICE_UNHEALTHY, "device unavailable");
+    const auto after = workerStatus();
+    EXPECT_FALSE(after.alive());
+    EXPECT_EQ(after.available_kv_cache(), before.available_kv_cache());
+    EXPECT_EQ(after.total_kv_cache(), before.total_kv_cache());
+}
+
+TEST(LocalRpcServerTest, DefaultEngineHealthKeepsSuccessfulCheckHealthProtocol) {
+    TestLocalRpcServer server;
+    auto               engine = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+    ASSERT_TRUE(engine->checkHealth().ok());
+    server.setEngineForTest(engine);
+    grpc::ServerContext   context;
+    EmptyPB               request;
+    CheckHealthResponsePB response;
+    EXPECT_TRUE(server.CheckHealth(&context, &request, &response).ok());
+    EXPECT_EQ(response.health(), "OK");
+}
+
+TEST(LocalRpcServerTest, UnhealthyCheckHealthReturnsUnavailableWithDomainDetails) {
+    TestLocalRpcServer server;
+    auto               engine = std::make_shared<HealthTestEngine>();
+    engine->health            = ErrorInfo(ErrorCode::SERVICE_UNHEALTHY, "serving device unavailable");
+    server.setEngineForTest(engine);
+    grpc::ServerContext   context;
+    EmptyPB               request;
+    CheckHealthResponsePB response;
+    const auto            status = server.CheckHealth(&context, &request, &response);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE);
+    EXPECT_NE(response.health(), "OK");
+    ErrorDetailsPB details;
+    ASSERT_TRUE(details.ParseFromString(status.error_details()));
+    EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::SERVICE_UNHEALTHY));
+    EXPECT_EQ(details.error_message(), "serving device unavailable");
+}
+
+TEST(RpcErrorCodeTest, CaptureBackpressureAndHealthRoundTripDistinctWireCodes) {
+    for (const auto code : {ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, ErrorCode::SERVICE_UNHEALTHY}) {
+        const bool capture = code == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE;
+        EXPECT_EQ(static_cast<int>(code), capture ? 8107 : 8216);
+        EXPECT_EQ(ErrorCodeToString(code), capture ? "HIDDEN_STATE_CAPTURE_BACKPRESSURE" : "SERVICE_UNHEALTHY");
+        const auto wire = transErrorCodeToRPC(code);
+        EXPECT_EQ(wire, capture ? ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE : ErrorCodePB::SERVICE_UNHEALTHY);
+        EXPECT_EQ(static_cast<int>(wire), capture ? 29 : 28);
+        RpcErrorPB error;
+        error.set_error_code(wire);
+        RpcErrorPB decoded;
+        ASSERT_TRUE(decoded.ParseFromString(error.SerializeAsString()));
+        EXPECT_EQ(transRPCErrorCode(decoded.error_code()), code);
+        EXPECT_EQ(transErrorCodeToGrpc(code),
+                  capture ? grpc::StatusCode::RESOURCE_EXHAUSTED : grpc::StatusCode::UNAVAILABLE);
+    }
+    for (const int raw_native : {28, 29}) {
+        EXPECT_EQ(transErrorCodeToRPC(static_cast<ErrorCode>(raw_native)), ErrorCodePB::UNKNOWN_ERROR);
+        EXPECT_EQ(transErrorCodeToGrpc(static_cast<ErrorCode>(raw_native)), grpc::StatusCode::INTERNAL);
+    }
+    for (const int raw_wire : {8107, 8215, 8216, 999999}) {
+        EXPECT_EQ(transRPCErrorCode(static_cast<ErrorCodePB>(raw_wire)), ErrorCode::UNKNOWN_ERROR);
+    }
+}
+
+TEST(LocalRpcServerTest, CaptureBackpressureAndHealthGrpcDetailsPreserveNativeCodes) {
+    TestLocalRpcServer server;
+    for (const auto code : {ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, ErrorCode::SERVICE_UNHEALTHY}) {
+        const bool capture = code == ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE;
+        for (const std::string message : {"", "HIDDEN_STATE_CAPTURE_BACKPRESSURE busy 8107"}) {
+            const auto status = server.serializeErrorMsg("capture", ErrorInfo(code, message));
+            EXPECT_EQ(status.error_code(),
+                      capture ? grpc::StatusCode::RESOURCE_EXHAUSTED : grpc::StatusCode::UNAVAILABLE);
+            ErrorDetailsPB details;
+            ASSERT_TRUE(details.ParseFromString(status.error_details()));
+            EXPECT_EQ(details.error_code(), capture ? 8107 : 8216);
+            EXPECT_EQ(details.error_message(), message);
+        }
     }
 }
 
@@ -1187,6 +1283,113 @@ TEST(LocalRpcServerTest, BatchGenerateCallReturnsTerminalErrorForRejectedEnqueue
         ASSERT_TRUE(result.has_error_info());
         EXPECT_EQ(result.error_info().error_code(), ErrorCodePB::EXECUTION_EXCEPTION);
         EXPECT_THAT(result.error_info().error_message(), HasSubstr("rejected input at index " + std::to_string(i)));
+    }
+}
+
+TEST(LocalRpcServerTest, PreCancelledCaptureSkipsReservationWhenCapacityIsFull) {
+    class FullCaptureEngine: public FailingEngine {
+    public:
+        FullCaptureEngine(): FailingEngine(EngineFailureMode::REJECT_ALL) {}
+
+        GenerateStreamPtr makeStream(const std::shared_ptr<GenerateInput>& input) override {
+            EXPECT_TRUE(input->generate_config->requiresHiddenStateCaptureAdmission());
+            reserve_attempts.push_back(input->request_id);
+            ModelConfig model;
+            model.max_seq_len = 3;
+            auto stream = std::make_shared<MockGenerateStream>(input, model, RuntimeConfig{});
+            stream->reportError(ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE,
+                                "full: " + std::to_string(input->request_id));
+            EXPECT_CALL(*stream, nextOutput(_)).Times(0);
+            return stream;
+        }
+
+        std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+        enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override {
+            ++batch_calls;
+            std::vector<GenerateStreamPtr> rejected;
+            for (const auto& input : inputs) {
+                rejected.push_back(makeStream(input));
+            }
+            return {std::vector<bool>(inputs.size(), false), std::move(rejected)};
+        }
+
+        int                  batch_calls = 0;
+        std::vector<int64_t> reserve_attempts;
+    };
+
+    for (bool all_cancelled : {false, true}) {
+        SCOPED_TRACE(all_cancelled);
+        TestLocalRpcServer server;
+        auto               engine = std::make_shared<FullCaptureEngine>();
+        server.setEngineForTest(engine);
+        server.meta_ = std::make_shared<RpcServerRuntimeMeta>();
+        PDCancelRegistry     registry(server.meta_);
+        BatchGenerateInputPB request;
+        for (int id : {101, 102, 103}) {
+            auto* input = request.add_inputs();
+            input->set_request_id(id);
+            input->add_token_ids(1);
+            auto* config = input->mutable_generate_config();
+            config->set_prefill_only(true);
+            config->set_capture_hidden_states(true);
+            config->set_reuse_cache(false);
+            if (all_cancelled || id == 102) {
+                const auto status = registry.cancel(id, {ErrorCode::CANCELLED, "already cancelled"});
+                ASSERT_TRUE(status.ok());
+                EXPECT_EQ(status.value(), CANCEL_STATUS_TOMBSTONED);
+            }
+        }
+        BatchGenerateOutputsPB response;
+        grpc::ServerContext    context;
+        ASSERT_TRUE(server.generateLocalBatch(&context, &request, &response, &registry).ok());
+        ASSERT_EQ(response.results_size(), request.inputs_size());
+        for (int i = 0; i < request.inputs_size(); ++i) {
+            const auto  id        = request.inputs(i).request_id();
+            const bool  cancelled = all_cancelled || id == 102;
+            const auto& result    = response.results(i);
+            ASSERT_TRUE(result.has_error_info());
+            EXPECT_FALSE(result.has_final_output());
+            EXPECT_EQ(result.error_info().error_code(),
+                      cancelled ? ErrorCodePB::CANCELLED : ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE);
+            EXPECT_EQ(result.error_info().error_message(),
+                      cancelled ? "already cancelled" : "full: " + std::to_string(id));
+            auto handle = registry.find(id);
+            if (cancelled) {
+                EXPECT_FALSE(handle);
+            } else {
+                ASSERT_TRUE(handle);
+                EXPECT_TRUE(handle->local_done.load());
+            }
+        }
+        const std::vector<int64_t> expected = all_cancelled ? std::vector<int64_t>{} : std::vector<int64_t>{101, 103};
+        EXPECT_EQ(engine->reserve_attempts, expected);
+        EXPECT_EQ(engine->batch_calls, all_cancelled ? 0 : 1);
+    }
+}
+
+TEST(LocalRpcServerTest, BatchAdmissionRejectionPreservesCardinalityOrderAndWireCode) {
+    TestLocalRpcServer   server;
+    auto                 engine = std::make_shared<FailingEngine>(EngineFailureMode::REJECT_ALL);
+    BatchGenerateInputPB request;
+    for (int i = 0; i < 3; ++i) {
+        request.add_inputs()->add_token_ids(i);
+        auto stream = createMockStream();
+        stream->reportError(i == 1 ? ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE : ErrorCode::SERVICE_UNHEALTHY,
+                            "reject item " + std::to_string(i));
+        EXPECT_CALL(*stream, nextOutput(_)).Times(0);
+        engine->streams.push_back(stream);
+    }
+    server.setEngineForTest(engine);
+    BatchGenerateOutputsPB response;
+    grpc::ServerContext    context;
+    ASSERT_TRUE(server.BatchGenerateCall(&context, &request, &response).ok());
+    ASSERT_EQ(response.results_size(), 3);
+    for (int i = 0; i < response.results_size(); ++i) {
+        ASSERT_TRUE(response.results(i).has_error_info());
+        EXPECT_EQ(response.results(i).error_info().error_code(),
+                  i == 1 ? ErrorCodePB::HIDDEN_STATE_CAPTURE_BACKPRESSURE : ErrorCodePB::SERVICE_UNHEALTHY);
+        EXPECT_EQ(response.results(i).error_info().error_message(), "reject item " + std::to_string(i));
+        EXPECT_FALSE(response.results(i).has_final_output());
     }
 }
 

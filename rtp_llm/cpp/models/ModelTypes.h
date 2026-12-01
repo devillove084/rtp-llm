@@ -9,9 +9,13 @@
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
+#include "rtp_llm/cpp/utils/ErrorCode.h"
+#include "rtp_llm/cpp/utils/ServingDeviceHealth.h"
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -87,6 +91,12 @@ struct GptModelInitParams {
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
     std::optional<bool> mtp_draft_update_fixed_width = std::nullopt;
+
+    int64_t hidden_state_capture_max_inflight_samples = 64;
+    int64_t hidden_state_capture_max_inflight_bytes   = 1073741824;
+    int64_t hidden_state_capture_max_inflight_tokens  = 131072;
+    int64_t hidden_state_capture_max_pending_batches  = 8;
+    int64_t hidden_state_capture_poll_interval_ms     = 1000;
 };
 
 enum GptModelInputIndex : size_t {
@@ -205,6 +215,49 @@ std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, in
 
 void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
 
+struct HiddenStateCaptureFatalState {
+    bool        failed{false};
+    std::string message;
+    // Includes unassignable Get/Set/Restore failures; not service-health evidence.
+    std::optional<ServingDeviceFault> runtime_fault;
+};
+
+// Shared by stream copies, but never owns an Executor/model. The cancellation
+// callback must be noexcept and may only release an unsubmitted reservation.
+class HiddenStateCaptureReservation final {
+public:
+    explicit HiddenStateCaptureReservation(std::function<void()> cancel_callback):
+        cancel_callback_(std::move(cancel_callback)) {}
+
+    ~HiddenStateCaptureReservation() {
+        cancel();
+    }
+
+    bool active() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<bool>(cancel_callback_);
+    }
+
+    void cancel() noexcept {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            callback.swap(cancel_callback_);
+        }
+        if (callback) {
+            callback();
+        }
+    }
+
+private:
+    mutable std::mutex    mutex_;
+    std::function<void()> cancel_callback_;
+};
+
+using HiddenStateCaptureReservationPtr = std::shared_ptr<HiddenStateCaptureReservation>;
+// Success must carry an active reservation; failures never represent an admitted request.
+using HiddenStateCaptureAdmissionResult = ErrorResult<HiddenStateCaptureReservationPtr>;
+
 class ModelBase {
 public:
     virtual ~ModelBase() = default;
@@ -214,8 +267,12 @@ public:
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
     virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
-    virtual std::optional<std::string> takeDeferredHiddenStateCaptureError() {
-        return std::nullopt;
+    virtual ServingDeviceHealthPtr servingDeviceHealth() const {
+        return {};
+    }
+    virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
+                                                                           int64_t /*valid_tokens*/) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "model does not support hidden-state capture"};
     }
 
     // Refresh only kv_cache_kernel_block_id-dependent state on a previously-

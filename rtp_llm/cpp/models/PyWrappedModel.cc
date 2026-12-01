@@ -40,6 +40,14 @@ namespace rtp_llm {
 
 namespace {
 
+// MIN preserves hard failures over request-local failures across lanes and TP ranks.
+enum class CaptureStatus : int32_t {
+    HARD_ERROR        = 0,
+    RECOVERABLE_ERROR = 1,
+    SUCCESS           = 2
+};
+
+
 /** Record metadata readiness after these copies, independently of the per-layer KV events. */
 torch::Tensor toHostAsync(const torch::Tensor& tensor, bool& has_d2h) {
     if (!tensor.defined() || !tensor.is_cuda()) {
@@ -470,24 +478,85 @@ PyWrappedModel::~PyWrappedModel() {
 }
 
 bool PyWrappedModel::shouldCaptureHiddenStates(const GptModelInputs& inputs) {
-    const bool capture_requested = inputs.capture_hidden_states && !inputs.warmup && !inputs.is_fake_stream
-                                   && hidden_state_capture_publisher_ != nullptr;
-    if (capture_requested) {
-        // The explicit capture request and capture configuration are identical on
-        // all TP ranks after the executor's existing input sync. Keep the
-        // Python/FFN packed-hidden shape stable even when TP0 has disabled store
-        // publishing.
-        (void)hidden_state_capture_publisher_->shouldPublish();
+    if (!inputs.capture_hidden_states || inputs.warmup || inputs.is_fake_stream) {
+        return false;
     }
-    return capture_requested;
+
+    RTP_LLM_PROFILE_SCOPE("py_model.capture_plan_status");
+    const bool publisher_available =
+        hidden_state_capture_publisher_ && hidden_state_capture_publisher_->shouldPublish();
+    bool ready = publisher_available && hidden_state_capture_initialization_error_.empty();
+    if (device_props_.tp_size > 1) {
+        // All ranks enter on the synchronized request bit, including ranks with
+        // no publisher or a failed local capability. Never synchronize in init:
+        // Python model/communicator construction may not yet be complete there.
+        const auto agree = [](std::vector<int64_t> values) {
+            const auto count = values.size();
+            for (size_t i = 0; i < count; ++i) {
+                values.push_back(~values[i]);
+            }
+            auto status      = torch::tensor(values, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+            status           = execAllReduce({status, ReduceOp::Min, ParallelMode::TP}).buffer.cpu();
+            const auto* data = status.data_ptr<int64_t>();
+            for (size_t i = 0; i < count; ++i) {
+                // MIN(x), MIN(~x) encode exact min/max without signed overflow or hash collisions.
+                if (data[i] != ~data[count + i]) {
+                    return false;
+                }
+            }
+            return data[0] != 0;
+        };
+        auto plan = hidden_state_capture_plan_;
+        plan.insert(plan.begin(), ready ? 1 : 0);
+        ready = agree(std::move(plan));
+        if (ready) {
+            // The fixed-size header agrees on length before this variable-size
+            // collective. Ordered IDs, not just their set, define packed columns.
+            auto layers = hidden_state_capture_layer_ids_;
+            layers.insert(layers.begin(), 1);
+            ready = agree(std::move(layers));
+        }
+    }
+    if (!ready) {
+        const auto reason =
+            hidden_state_capture_initialization_error_.empty() ?
+                "hidden-state capture capability, availability or ordered plan disagrees across TP ranks" :
+                hidden_state_capture_initialization_error_;
+        if (publisher_available && hidden_state_capture_initialization_error_.empty()) {
+            hidden_state_capture_publisher_->rejectLayout(reason);
+        }
+        discardHiddenStateCapture(inputs, reason);
+    }
+    return ready;
 }
 
-HiddenStateCaptureStats PyWrappedModel::hiddenStateCaptureStats() const {
-    return hidden_state_capture_publisher_ ? hidden_state_capture_publisher_->stats() : HiddenStateCaptureStats{};
+ServingDeviceHealthPtr PyWrappedModel::servingDeviceHealth() const {
+    return hidden_state_capture_publisher_ ? hidden_state_capture_publisher_->servingDeviceHealth() : nullptr;
 }
 
-std::optional<std::string> PyWrappedModel::takeDeferredHiddenStateCaptureError() {
-    return hidden_state_capture_publisher_ ? hidden_state_capture_publisher_->takeDeferredError() : std::nullopt;
+HiddenStateCaptureAdmissionResult PyWrappedModel::tryReserveHiddenStateCapture(int64_t request_id,
+                                                                               int64_t valid_tokens) {
+    if (!hidden_state_capture_publisher_) {
+        return {ErrorCode::EXECUTION_EXCEPTION, "hidden-state capture publisher is unavailable"};
+    }
+    return hidden_state_capture_publisher_->tryReserve(request_id, valid_tokens);
+}
+
+void PyWrappedModel::discardHiddenStateCapture(const GptModelInputs& inputs, const std::string& reason) {
+    // This cancellation is intentionally over the model-input request IDs. The
+    // normal gather gate admits capture only when every participating context
+    // stream is a candidate with a reservation; direct test callers must model
+    // the same reservation contract before setting capture_hidden_states.
+    RTP_LLM_LOG_WARNING("[PyWrappedModel] dropping hidden-state capture side path: %s", reason.c_str());
+    if (device_props_.tp_rank != 0 || !hidden_state_capture_publisher_ || !inputs.request_id.defined()
+        || !inputs.request_id.device().is_cpu() || inputs.request_id.scalar_type() != torch::kInt64
+        || inputs.request_id.layout() != torch::kStrided) {
+        return;
+    }
+    const auto request_ids = inputs.request_id.contiguous();
+    for (int64_t i = 0; i < request_ids.numel(); ++i) {
+        hidden_state_capture_publisher_->discardReserved(request_ids.data_ptr<int64_t>()[i]);
+    }
 }
 
 // Helper function to build PyAttentionInputs from GptModelInputs
@@ -1129,7 +1198,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
     auto*      runner          = selectGraphRunner(py_model_inputs.attention_inputs);
     auto&      state           = selectGraphState(py_model_inputs.attention_inputs);
     const bool can_prepare_graph =
-        moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
+        !inputs.capture_hidden_states && moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE);
     if (can_prepare_graph) {
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
@@ -1153,7 +1222,7 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
     attention_inputs_by_tag_ = setupKVCacheForAttentionInputs(attention_inputs_, inputs);
     fusedCopy(d2d_copies_);
 
-    if (enable_cuda_graph_) {
+    if (!inputs.capture_hidden_states && enable_cuda_graph_) {
         auto  empty           = torch::Tensor();
         auto  py_model_inputs = PyModelInputs({empty,
                                                empty,
@@ -1211,11 +1280,17 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
 
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
 
-    if (hidden_state_capture_publisher_) {
-        hidden_state_capture_publisher_->beginForward();
-    }
     cp_mtp_last_hidden_states_ = torch::Tensor();
     const bool capture_hidden_states = shouldCaptureHiddenStates(raw_inputs);
+    std::optional<GptModelInputs> fallback_inputs;
+    bool resolve_moe_phase = true;
+    if (raw_inputs.capture_hidden_states && !capture_hidden_states) {
+        fallback_inputs.emplace(raw_inputs).capture_hidden_states = false;
+        // Async prepare may have skipped graph preparation using the original capture bit.
+        // Rebuild without repeating an already completed EP-wide phase collective.
+        resolve_moe_phase = !prepared_attention_inputs_.exchange(false, std::memory_order_acq_rel);
+    }
+    const auto& effective_inputs    = fallback_inputs ? *fallback_inputs : raw_inputs;
     const bool has_context_request   = raw_inputs.input_lengths.size(0) != raw_inputs.sequence_lengths.size(0);
     const bool sp_padding            = usesSequenceParallelPadding(raw_inputs);
     // Target Verify on a Query-CP Prefill worker uses the Decode attention
@@ -1227,16 +1302,20 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
     const bool defer_sp_padding = enable_cuda_graph_ && !capture_hidden_states && !use_context_parallel
                                   && (!has_context_request || raw_inputs.is_target_verify || raw_inputs.is_draft_extend
                                       || generation_prefill_graph_runner_);
-    auto       padded_inputs =
-        sp_padding ? (defer_sp_padding ? raw_inputs : padSequenceParallelInputs(raw_inputs)) : GptModelInputs{};
-    const auto& inputs      = sp_padding ? padded_inputs : raw_inputs;
-    const auto& post_inputs = sp_padding ? raw_inputs : inputs;
+    auto padded_inputs = sp_padding ? (defer_sp_padding ? effective_inputs : padSequenceParallelInputs(effective_inputs)) :
+                                      GptModelInputs{};
+    const auto& inputs      = sp_padding ? padded_inputs : effective_inputs;
+    const auto& post_inputs = sp_padding ? effective_inputs : inputs;
     if (sp_padding && !defer_sp_padding) {
         // Async prepare used raw dimensions; eager consumes the padded layout.
         prepared_attention_inputs_.store(false, std::memory_order_release);
     }
     holdInputsHostBuffers(inputs);
+    // Snapshot logical publish metadata before CP rewrites inputs. SP padding is
+    // execution-only: its dummy tokens/requests must never reach the publisher.
     const auto capture_input_ids = capture_hidden_states ? post_inputs.combo_tokens : torch::Tensor();
+    auto       capture_input_lengths = capture_hidden_states ? post_inputs.input_lengths : torch::Tensor();
+    const auto capture_request_ids   = capture_hidden_states ? post_inputs.request_id : torch::Tensor();
 
     // Packed hidden-state collection is eager, not a generation-prefill graph attempt.
     GenerationPrefillCudaGraphStatus generation_prefill_cuda_graph_status =
@@ -1252,6 +1331,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
     try {
         RTP_LLM_LOG_DEBUG("Calling forward method on Python object instance.");
 
+        if (capture_hidden_states && device_props_.tp_rank == 0 && !use_context_parallel) {
+            auto host_lengths = torch::empty(capture_input_lengths.sizes(),
+                                             capture_input_lengths.options().device(torch::kCPU).pinned_memory(true));
+            host_lengths.copy_(capture_input_lengths, /*non_blocking=*/capture_input_lengths.is_cuda());
+            capture_input_lengths = std::move(host_lengths);
+        }
         PyContextParallelParams cp_params;
         if (use_context_parallel) {
             /** Build rank-local inputs and CP metadata, including configured MTP hidden-state layout. */
@@ -1262,7 +1347,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
         }
 
         if (!prepared_attention_inputs_.load(std::memory_order_acquire)) {
-            prepareAttentionInputs(inputs, /*skip_forward_event_sync=*/true, &post_inputs);
+            prepareAttentionInputs(inputs, /*skip_forward_event_sync=*/true, &post_inputs, resolve_moe_phase);
         }
         if (use_context_parallel) {
             attention_inputs_.context_parallel_info = cp_params;
@@ -1358,7 +1443,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
         cache_store_write_cycle.finish();
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
-        auto attach_model_outputs = [&py_model_outputs](GptModelOutputs outputs) {
+        std::unordered_set<int64_t> submitted_capture_request_ids;
+        auto attach_model_outputs = [&py_model_outputs, &submitted_capture_request_ids](GptModelOutputs outputs) {
+            outputs.submitted_capture_request_ids = std::move(submitted_capture_request_ids);
             if (py_model_outputs.mtp_target_hidden_states.defined()) {
                 outputs.mtp_target_hidden_states = py_model_outputs.mtp_target_hidden_states;
             }
@@ -1369,9 +1456,7 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
             /** Non-tail stages may return only boundary tensors; leave their layout intact for the next stage. */
             return with_generation_prefill_cuda_graph_status(attach_model_outputs(GptModelOutputs{}));
         }
-        /** Capture consumes the packed Python output directly; ordinary outputs retain their owned clone. */
-        auto hidden_states =
-            capture_hidden_states ? py_model_outputs.hidden_states : py_model_outputs.hidden_states.clone();
+        auto hidden_states = py_model_outputs.hidden_states.clone();
         if (sp_padding) {
             hidden_states = hidden_states.narrow(0, 0, raw_inputs.combo_tokens.numel());
         }
@@ -1393,54 +1478,67 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
         }
         if (capture_hidden_states) {
             const auto& token_ids              = py_model_inputs.input_ids;
-            auto        capture_input_lengths  = inputs.input_lengths;
             int64_t     capture_expected_rows  = capture_input_ids.numel();
             std::string capture_layout_context = "captured hidden-state";
+            auto        captured_hidden_states = py_model_outputs.captured_hidden_states.value_or(torch::Tensor());
+            std::string local_capture_error    = py_model_outputs.capture_error.value_or("");
+            std::string local_layout_error;
+            if (local_capture_error.empty()) {
+                local_layout_error = hidden_state_capture_publisher_->validatePackedLayout(
+                    captured_hidden_states, token_ids.numel(), token_ids.device(), "captured hidden-state");
+            }
 
-            // Every TP rank must agree before any rank publishes or consumes a
-            // fallback. This is intentionally the single capture-layout
-            // collective for this forward: CP validates its rank-local output
-            // here and restores it only after the status has been reduced;
-            // non-CP uses the same mechanism instead of letting a non-owner
-            // silently return a zero fallback while TP0 publishes.
+            // Python propagates model/runtime fatal errors instead of returning
+            // capture_error. A request-local hook/pack failure has no payload to
+            // validate and must not permanently disable subsequent captures.
+            // Every rank makes the same CP restore decision with one collective.
+            auto capture_status = !local_layout_error.empty()  ? CaptureStatus::HARD_ERROR :
+                                  !local_capture_error.empty() ? CaptureStatus::RECOVERABLE_ERROR :
+                                                                 CaptureStatus::SUCCESS;
             {
                 RTP_LLM_PROFILE_SCOPE("py_model.capture_layout_status");
-                auto local_layout_error = hidden_state_capture_publisher_->validatePackedLayout(
-                    hidden_states, token_ids.numel(), token_ids.device(), "captured hidden-state");
-                auto layout_status =
-                    torch::tensor({local_layout_error.empty() ? int32_t{1} : int32_t{0}},
-                                  torch::TensorOptions().dtype(torch::kInt32).device(token_ids.device()));
                 if (device_props_.tp_size > 1) {
+                    auto layout_status =
+                        torch::tensor({static_cast<int32_t>(capture_status)},
+                                      torch::TensorOptions().dtype(torch::kInt32).device(token_ids.device()));
                     layout_status = execAllReduce({layout_status, ReduceOp::Min, ParallelMode::TP}).buffer;
-                }
-                if (!local_layout_error.empty() || layout_status.item<int32_t>() == 0) {
-                    if (local_layout_error.empty()) {
-                        local_layout_error = "captured hidden-state layout contract violation on another TP rank";
-                    }
-                    hidden_state_capture_publisher_->rejectLayout(std::move(local_layout_error));
-                    auto fallback_last_hidden = hidden_state_capture_publisher_->makeFallback(
-                        hidden_states, capture_input_ids.numel(), token_ids.device());
-                    return with_generation_prefill_cuda_graph_status(attach_model_outputs(
-                        callForwardPostLayers(fallback_last_hidden, post_inputs, true, fallback_last_hidden.size(0))));
+                    capture_status = static_cast<CaptureStatus>(layout_status.item<int32_t>());
                 }
             }
-
-            if (use_context_parallel) {
-                RTP_LLM_PROFILE_SCOPE("py_model.capture_cp_restore");
-                capture_expected_rows = static_cast<int64_t>(
-                    context_parallel_processor_->handleOutputs(hidden_states, post_inputs, cp_params));
-                capture_layout_context = "context parallel restored captured hidden-state";
-                capture_input_lengths  = cp_params.prefill_actual_input_lengths_cpu;
+            if (capture_status == CaptureStatus::HARD_ERROR) {
+                if (local_layout_error.empty()) {
+                    local_layout_error = "captured hidden-state layout contract violation on another TP rank";
+                }
+                hidden_state_capture_publisher_->rejectLayout(local_layout_error);
+                discardHiddenStateCapture(post_inputs, local_layout_error);
+            } else if (capture_status == CaptureStatus::RECOVERABLE_ERROR) {
+                if (local_capture_error.empty()) {
+                    local_capture_error = "recoverable hidden-state capture failure on another TP rank";
+                }
+                hidden_state_capture_publisher_->rejectRequest(local_capture_error, /*operational=*/true);
+                discardHiddenStateCapture(post_inputs, local_capture_error);
+            } else {
+                if (use_context_parallel) {
+                    RTP_LLM_PROFILE_SCOPE("py_model.capture_cp_restore");
+                    capture_expected_rows = static_cast<int64_t>(
+                        context_parallel_processor_->handleOutputs(captured_hidden_states, post_inputs, cp_params));
+                    capture_layout_context = "context parallel restored captured hidden-state";
+                    capture_input_lengths  = cp_params.prefill_actual_input_lengths_cpu;
+                } else if (sp_padding) {
+                    captured_hidden_states = captured_hidden_states.narrow(0, 0, capture_expected_rows);
+                }
+                auto* receipt = inputs.skip_lm_head ? &submitted_capture_request_ids : nullptr;
+                if (device_props_.tp_rank == 0
+                    && !hidden_state_capture_publisher_->trySubmit(captured_hidden_states,
+                                                                   capture_input_ids,
+                                                                   capture_input_lengths,
+                                                                   capture_request_ids,
+                                                                   capture_expected_rows,
+                                                                   capture_layout_context,
+                                                                   receipt)) {
+                    discardHiddenStateCapture(post_inputs, "capture publication was not admitted");
+                }
             }
-            auto last_hidden_states = hidden_state_capture_publisher_->publish(hidden_states,
-                                                                               capture_input_ids,
-                                                                               capture_input_lengths,
-                                                                               inputs.request_id,
-                                                                               capture_expected_rows,
-                                                                               capture_layout_context,
-                                                                               token_ids.device());
-            return with_generation_prefill_cuda_graph_status(attach_model_outputs(
-                callForwardPostLayers(last_hidden_states, post_inputs, true, last_hidden_states.size(0))));
         }
         if (use_context_parallel) {
             if (!inputs.need_all_logits && !inputs.need_all_hidden_states) {
@@ -1468,13 +1566,13 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& raw_inputs) {
 
     } catch (const py::error_already_set& e) {
         RTP_LLM_LOG_ERROR("Python error during forward call on Python instance: %s", e.what());
-        throw std::runtime_error(std::string("pybind11 error during forward call on Python instance: ") + e.what());
+        throw;
     } catch (const std::exception& e) {
         RTP_LLM_LOG_ERROR("C++ error during forward call on Python instance: %s", e.what());
-        throw std::runtime_error(std::string("C++ error during forward call on Python instance: ") + e.what());
+        throw;
     } catch (...) {
         RTP_LLM_LOG_ERROR("An unknown error occurred during forward call on Python instance.");
-        throw std::runtime_error("An unknown error occurred during forward call on Python instance.");
+        throw;
     }
 }
 

@@ -85,6 +85,78 @@ bool useStreamAsyncReserveTokens() {
 
 }  // namespace
 
+bool GenerateStream::requiresFullContextForHiddenStateCapture() const {
+    const auto  role   = stream_cache_resource_->resourceContext().role_type;
+    const auto& config = *generateConfig();
+    return (role == RoleType::PREFILL || role == RoleType::PDFUSION)
+           && (config.isPrefillOnly() || (config.capture_hidden_states && !config.reuse_cache));
+}
+
+bool GenerateStream::isHiddenStateCaptureCandidate() const {
+    const auto& config = *generateConfig();
+    return requiresFullContextForHiddenStateCapture() && !(config.capture_hidden_states && config.reuse_cache)
+           && !chunkedPrefillEnabled() && !hasError() && !isFakeStream() && !generate_input_->fake_query
+           && isContextStream() && !hasNumBeams() && maxBatchSize() == 1 && currentBatchSize() == 1 && iterCount() == 0
+           && config.variable_num_beams.empty() && config.num_return_sequences == 1 && inputLength() > 0
+           && seqLength() == inputLength() && prefixLength() == 0 && reuseLength() == 0
+           && contextLength() == inputLength() && config.num_validate_token == 0 && score_len_ == 0
+           && !contain_propose_token_;
+}
+
+bool GenerateStream::tryClaimSchedulerAdmission() noexcept {
+    auto expected = SchedulerAdmission::AVAILABLE;
+    return scheduler_admission_.compare_exchange_strong(
+        expected, SchedulerAdmission::CLAIMED, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+GenerateStream::SchedulerAdmission GenerateStream::schedulerAdmission() const noexcept {
+    return scheduler_admission_.load(std::memory_order_acquire);
+}
+
+void GenerateStream::finishSchedulerAdmission(bool handed_off) noexcept {
+    // Only the successful claimant may finish. Once handed off, rejection is
+    // allowed only when the scheduler explicitly reports it never accepted it.
+    scheduler_admission_.store(
+        handed_off ? SchedulerAdmission::HANDED_OFF : SchedulerAdmission::REJECTED, std::memory_order_release);
+}
+
+void GenerateStream::rejectSchedulerAdmission(bool after_handoff) noexcept {
+    auto expected = after_handoff ? SchedulerAdmission::HANDED_OFF : SchedulerAdmission::CLAIMED;
+    if (!scheduler_admission_.compare_exchange_strong(
+            expected, SchedulerAdmission::REJECTED, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+    }
+    // Fail closed before diagnostics, which may allocate/throw. Cleanup is
+    // independent of error reporting and never replaces the original exception.
+    try {
+        if (!hasError()) {
+            reportError(ErrorCode::EXECUTION_EXCEPTION, "");
+        }
+    } catch (...) {}
+    cancelHiddenStateCapture();
+    try {
+        if (!finishWithoutGenerate()) {
+            releaseResource();
+        }
+    } catch (...) {
+        // The original wrapper retains release authority for a destructor retry.
+    }
+}
+
+bool GenerateStream::hasHiddenStateCaptureReservation() const {
+    return hidden_state_capture_reservation_ && hidden_state_capture_reservation_->active();
+}
+
+void GenerateStream::setHiddenStateCaptureReservation(HiddenStateCaptureReservationPtr reservation) {
+    hidden_state_capture_reservation_ = std::move(reservation);
+}
+
+void GenerateStream::cancelHiddenStateCapture() const noexcept {
+    if (hidden_state_capture_reservation_) {
+        hidden_state_capture_reservation_->cancel();
+    }
+}
+
 GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                                const ModelConfig&               model_config,
                                const RuntimeConfig&             runtime_config,
@@ -154,15 +226,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
 
     setReturnAllProbs(generate_input_->generate_config->return_all_probs);
 
-    // TorchSpec target hidden-state capture publishes one result per request and cannot be split across chunks.
     const auto chunk_size = runtime_config.fifo_scheduler_config.prefill_chunk_size;
-    if (!input->fake_query && chunk_size > 0 && input->generate_config->isPrefillOnly()
-        && !model_config.hidden_state_capture_layer_ids.empty()
-        && (resource_context.role_type == RoleType::PREFILL || resource_context.role_type == RoleType::PDFUSION)) {
-        reportEvent(
-            StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: hidden_state_capture");
-        return;
-    }
     if (!input->fake_query && chunk_size > 0
         && (resource_context.role_type == RoleType::PREFILL || resource_context.role_type == RoleType::PDFUSION)) {
         const auto& config = *generateConfig();
@@ -785,6 +849,10 @@ int64_t GenerateStream::prefillDiskReuseLen() const {
 void GenerateStream::incLastOutputPos() {
     last_output_pos_++;
     last_frontend_metric_output_pos_++;
+}
+
+bool GenerateStream::shouldCaptureHiddenStates() const {
+    return isHiddenStateCaptureCandidate();
 }
 
 bool GenerateStream::isContextStream() const {

@@ -383,6 +383,11 @@ void StreamCacheResource::failPrefillPublication(const ErrorInfo& error) {
 
 void StreamCacheResource::releaseResource() {
     RTP_LLM_PROFILE_FUNCTION();
+    // Both scheduler terminal transitions and explicit release arrive here
+    // after async bookkeeping. Submitted samples are owned by the publisher.
+    if (stream_) {
+        stream_->cancelHiddenStateCapture();
+    }
     if (!resource_context_.cache_manager) {
         return;
     }
@@ -1293,10 +1298,13 @@ void StreamCacheResource::reportMallocRetry() const {
 }
 
 bool StreamCacheResource::reuseCache() const {
-    // AND logic: global REUSE_CACHE=1 AND per-request reuse_cache both must be true.
-    // Per-request field flows frontend → FlexLB → engine via protobuf.
-    return !stream_->generateConfig()->isPrefillOnly() && resource_context_.reuse_cache
-           && (resource_context_.ignore_request_cache_switches || stream_->reuseCache());
+    if (!resource_context_.reuse_cache || stream_->generateConfig()->isPrefillOnly()) {
+        return false;
+    }
+    // Positive-token capture requires reuse_cache=false. Only a live reservation
+    // keeps that opt-out binding when the deployment ignores request switches.
+    return stream_->reuseCache()
+           || (resource_context_.ignore_request_cache_switches && !stream_->hasHiddenStateCaptureReservation());
 }
 
 bool StreamCacheResource::resolveWritebackEnabled(bool                       deployment_enabled,

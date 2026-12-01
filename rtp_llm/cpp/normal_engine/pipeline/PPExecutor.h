@@ -74,6 +74,7 @@ public:
 
     void drainPendingResults();
 
+    ServingDeviceHealthPtr servingDeviceHealth() const override;
     absl::Status finish() override;
 
     bool updateEplbConfig(const EPLBConfig& config) override;

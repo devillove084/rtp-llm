@@ -165,6 +165,27 @@ public:
         stream_magic_ = 0;
     }
 
+    enum class SchedulerAdmission : uint8_t {
+        AVAILABLE,
+        CLAIMED,
+        HANDED_OFF,
+        REJECTED
+    };
+    // Claim before any admission-time mutation;
+    // publish HANDED_OFF before the scheduler can expose WAITING/RUNNING work.
+    bool               tryClaimSchedulerAdmission() noexcept;
+    SchedulerAdmission schedulerAdmission() const noexcept;
+    void               finishSchedulerAdmission(bool handed_off) noexcept;
+    // Only the successful claimant (or an explicitly refusing scheduler) may
+    // invoke these. Ambiguous scheduler exceptions must keep HANDED_OFF.
+    void rejectSchedulerAdmission(bool after_handoff = false) noexcept;
+    // Request-level P-side cache policy, independent of best-effort capture admission.
+    bool requiresFullContextForHiddenStateCapture() const;
+    bool isHiddenStateCaptureCandidate() const;
+    bool hasHiddenStateCaptureReservation() const;
+    void setHiddenStateCaptureReservation(HiddenStateCaptureReservationPtr reservation);
+    void cancelHiddenStateCapture() const noexcept;
+
     bool isStreamAlive() const {
         return stream_magic_ == STREAM_MAGIC;
     }
@@ -961,9 +982,16 @@ public:
         score_stream_ = stream;
     }
 
+    // Preserve the zero-token full-prompt contract and explicit no-reuse capture policy.
+    bool requiresFullContextForCapture() const {
+        return generateConfig()->isPrefillOnly() || requiresFullContextForHiddenStateCapture();
+    }
+
+    bool shouldCaptureHiddenStates() const;
+
     bool reuseCache() const {
         const auto& config = *generate_input_->generate_config;
-        return config.reuse_cache && !config.isPrefillOnly();
+        return config.reuse_cache && !requiresFullContextForCapture();
     }
 
     bool enableDeviceCache() const {
@@ -1056,6 +1084,8 @@ protected:
     bool prepareMtpCacheForNextStep();
 
     void                               notifyLocalCleanupProgress();
+    HiddenStateCaptureReservationPtr hidden_state_capture_reservation_;
+    std::atomic<SchedulerAdmission>  scheduler_admission_{SchedulerAdmission::AVAILABLE};
     std::mutex                         cleanup_observers_mutex_;
     std::vector<std::function<void()>> cleanup_observers_;
 

@@ -1442,6 +1442,335 @@ TEST_F(NormalEngineTest, testDirectEngineEntriesConvertPrefillValidationErrorsTo
     EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
 }
 
+TEST_F(NormalEngineTest, testDeviceHealthCachedBeforeStartupAndSurvivesConcurrentStop) {
+    class HealthModel: public MockModel {
+    public:
+        HealthModel(size_t vocab, ServingDeviceHealthPtr health): MockModel(vocab), health_(std::move(health)) {}
+        ServingDeviceHealthPtr servingDeviceHealth() const override {
+            return health_;
+        }
+
+    private:
+        ServingDeviceHealthPtr health_;
+    };
+    for (bool startup_failure : {false, true}) {
+        ModelConfig   model;
+        RuntimeConfig runtime;
+        KVCacheConfig cache;
+        auto          params = createEngineInitParams(CustomConfig{}, model, runtime, cache);
+        auto          health = std::make_shared<ServingDeviceHealth>();
+        if (startup_failure) {
+            health->observeRuntimeResult({DeviceRuntimeDomain::CUDA, 700, 0, DeviceRuntimeOperation::EVENT_WAIT});
+        }
+        NormalExecutor::test_model_factory = [&](const GptModelInitParams&) {
+            return std::make_unique<HealthModel>(model.vocab_size, health);
+        };
+        struct FactoryReset {
+            ~FactoryReset() {
+                NormalExecutor::test_model_factory = nullptr;
+            }
+        } reset;
+        auto engine = std::make_shared<NormalEngine>(params, nullptr);
+        EXPECT_EQ(engine->serving_device_health_, health);
+        EXPECT_TRUE(engine->EngineBase::checkHealth().ok());
+        EXPECT_EQ(engine->checkHealth().ok(), !startup_failure);
+        std::atomic<bool> wrong_result{false};
+        std::thread       reader([&] {
+            for (int i = 0; i < 10000; ++i) {
+                if (engine->checkHealth().ok() == startup_failure) {
+                    wrong_result.store(true);
+                }
+            }
+        });
+        EXPECT_TRUE(engine->stop().ok());
+        reader.join();
+        EXPECT_FALSE(wrong_result.load());
+        EXPECT_EQ(engine->executor_, nullptr);
+        EXPECT_EQ(engine->serving_device_health_, health);
+        health->observeRuntimeResult({DeviceRuntimeDomain::CUDA, 710, 0, DeviceRuntimeOperation::STREAM_WAIT});
+        EXPECT_EQ(engine->checkHealth().code(), ErrorCode::SERVICE_UNHEALTHY);
+    }
+}
+
+TEST_F(NormalEngineTest, testCaptureAdmissionAndEnqueueCancellationUseRequestAndGlobalGates) {
+    using Code = ErrorCode;
+    class RecordingExecutor: public Executor {
+    public:
+        absl::Status process(const ScheduleOutput&, int64_t) override {
+            ADD_FAILURE() << "the engine loop must remain stopped for admission-only tests";
+            return absl::InternalError("unexpected model execution");
+        }
+
+        HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t tokens) override {
+            reserve_calls.emplace_back(request_id, tokens);
+            if (reserve_error) {
+                std::rethrow_exception(reserve_error);
+            }
+            if (admission_code != Code::NONE_ERROR) {
+                return {admission_code, "typed admission rejection"};
+            }
+            return std::exchange(next_reservation, {});
+        }
+
+        HiddenStateCaptureReservationPtr         next_reservation;
+        std::vector<std::pair<int64_t, int64_t>> reserve_calls;
+        std::exception_ptr                       reserve_error;
+        Code                                     admission_code = Code::NONE_ERROR;
+    };
+    enum class Rejection {
+        NONE,
+        EXISTING_ERROR,
+        SCHEDULER_LENGTH
+    };
+    struct TestCase {
+        const char*        name;
+        bool               global_capture;
+        int                max_new_tokens;
+        bool               capture_hidden_states;
+        bool               reuse_cache;
+        bool               offer_reservation;
+        bool               expect_reserve_call;
+        Code               admission_code          = Code::NONE_ERROR;
+        Code               expected_creation_error = Code::NONE_ERROR;
+        std::exception_ptr reserve_error           = {};
+        bool               expect_bad_alloc        = false;
+        Rejection          rejection               = Rejection::NONE;
+        bool               inactive_reservation    = false;
+    };
+    const auto     runtime_error = std::make_exception_ptr(std::runtime_error("unclassified executor failure"));
+    const auto     bad_alloc     = std::make_exception_ptr(std::bad_alloc());
+    const auto     ok            = Code::NONE_ERROR;
+    const auto     busy          = Code::HIDDEN_STATE_CAPTURE_BACKPRESSURE;
+    const TestCase cases[]       = {
+        {"global-off", false, 1, true, false, true, false},
+        {"generation-default", true, 1, false, true, true, false},
+        {"generation-opt-in", true, 1, true, false, true, true},
+        {"generation-reuse-conflict", true, 1, true, true, true, false},
+        {"zero-token-legacy", true, 0, false, true, true, true},
+        {"strict-accepted", true, 0, true, false, true, true},
+        {"strict-reuse-conflict", true, 0, true, true, false, false, ok, Code::INVALID_PARAMS},
+        {"strict-unconfigured", false, 0, true, false, false, false, ok, Code::EXECUTION_EXCEPTION},
+        {"strict-backpressure", true, 0, true, false, false, true, busy, busy},
+        {"strict-too-large", true, 0, true, false, false, true, Code::INVALID_PARAMS, Code::INVALID_PARAMS},
+        {"strict-unavailable", true, 0, true, false, false, true, Code::EXECUTION_EXCEPTION, Code::EXECUTION_EXCEPTION},
+        {"strict-stopping", true, 0, true, false, false, true, Code::CANCELLED, Code::CANCELLED},
+        {"strict-invalid-success-token", true, 0, true, false, false, true, ok, Code::EXECUTION_EXCEPTION},
+        {"strict-inactive-reservation",
+               true,
+               0,
+               true,
+               false,
+               true,
+               true,
+               ok,
+               Code::EXECUTION_EXCEPTION,
+               {},
+               false,
+               Rejection::NONE,
+               true},
+        {"generation-quota-fail-open", true, 1, true, false, false, true, busy},
+        {"bare-zero-quota-fail-open", true, 0, false, true, false, true, busy},
+        {"generation-unavailable-fail-open", true, 1, true, false, false, true, Code::EXECUTION_EXCEPTION},
+        {"bare-zero-unavailable-fail-open", true, 0, false, true, false, true, Code::EXECUTION_EXCEPTION},
+        {"generation-runtime-error", true, 1, true, false, false, true, ok, ok, runtime_error},
+        {"bare-zero-runtime-error", true, 0, false, true, false, true, ok, ok, runtime_error},
+        {"strict-runtime-error", true, 0, true, false, false, true, ok, ok, runtime_error},
+        {"generation-bad-alloc", true, 1, true, false, false, true, ok, ok, bad_alloc, true},
+        {"bare-zero-bad-alloc", true, 0, false, true, false, true, ok, ok, bad_alloc, true},
+        {"strict-bad-alloc", true, 0, true, false, false, true, ok, ok, bad_alloc, true},
+        {"enqueue-invalid-stream", true, 1, true, false, true, true, ok, ok, {}, false, Rejection::EXISTING_ERROR},
+        {"enqueue-scheduler-length-rejection",
+               true,
+               1,
+               true,
+               false,
+               true,
+               true,
+               ok,
+               ok,
+               {},
+               false,
+               Rejection::SCHEDULER_LENGTH},
+    };
+    auto engine = createMockEngine(CustomConfig{});
+    ASSERT_TRUE(engine->stop().ok());
+    auto  executor     = std::make_unique<RecordingExecutor>();
+    auto* recorder     = executor.get();
+    engine->executor_  = std::move(executor);
+    // The native stop path expects a loop whenever it owns an executor. Remove
+    // the test double even if a fatal assertion exits the test early.
+    struct ResetExecutor {
+        std::unique_ptr<Executor>& executor;
+        ~ResetExecutor() { executor.reset(); }
+    } reset_executor{engine->executor_};
+    engine->capture_admission_closed_ = false;
+    int64_t request_id = 1000;
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        ASSERT_EQ(engine->getScheduler().onflightStreams(), 0);
+        engine->model_config_.hidden_state_capture_layer_ids =
+            test_case.global_capture ? std::vector<int64_t>{0} : std::vector<int64_t>{};
+        engine->reserve_step_                               = 0;
+        auto                             cancellation_count = std::make_shared<std::atomic<int>>(0);
+        HiddenStateCaptureReservationPtr offered;
+        if (test_case.offer_reservation) {
+            offered = std::make_shared<HiddenStateCaptureReservation>(
+                [cancellation_count]() noexcept { ++*cancellation_count; });
+        }
+        if (test_case.inactive_reservation) {
+            ASSERT_NE(offered, nullptr);
+            offered->cancel();
+        }
+        recorder->next_reservation = offered;
+        recorder->reserve_error    = test_case.reserve_error;
+        recorder->admission_code   = test_case.admission_code;
+        recorder->reserve_calls.clear();
+        auto query             = std::make_shared<GenerateInput>();
+        query->request_id      = request_id++;
+        query->input_ids       = torch::tensor({1, 2}, torch::kInt32);
+        query->generate_config = std::make_shared<GenerateConfig>();
+        ASSERT_FALSE(query->generate_config->capture_hidden_states);
+        query->generate_config->max_new_tokens        = test_case.max_new_tokens;
+        query->generate_config->capture_hidden_states = test_case.capture_hidden_states;
+        query->generate_config->reuse_cache           = test_case.reuse_cache;
+
+        const auto        expected_calls = test_case.expect_reserve_call ?
+                                               (std::vector<std::pair<int64_t, int64_t>>{{query->request_id, 2}}) :
+                                               (std::vector<std::pair<int64_t, int64_t>>{});
+        GenerateStreamPtr stream;
+        if (test_case.reserve_error) {
+            if (test_case.expect_bad_alloc) {
+                EXPECT_THROW(stream = engine->makeStream(query), std::bad_alloc);
+            } else {
+                EXPECT_THROW(stream = engine->makeStream(query), std::runtime_error);
+            }
+            EXPECT_EQ(stream, nullptr);
+            EXPECT_EQ(recorder->reserve_calls, expected_calls);
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            continue;
+        }
+        ASSERT_NO_THROW(stream = engine->makeStream(query));
+        ASSERT_NE(stream, nullptr);
+        if (test_case.expected_creation_error != ErrorCode::NONE_ERROR) {
+            ASSERT_TRUE(stream->hasError());
+            EXPECT_EQ(stream->statusInfo().code(), test_case.expected_creation_error);
+            EXPECT_EQ(recorder->reserve_calls, expected_calls);
+            engine->enqueue(stream);
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+            EXPECT_EQ(cancellation_count->load(), test_case.inactive_reservation ? 1 : 0);
+            recorder->next_reservation.reset();
+            continue;
+        }
+        ASSERT_FALSE(stream->hasError());
+        EXPECT_EQ(stream->generateConfig()->max_new_tokens, test_case.max_new_tokens);
+        EXPECT_EQ(stream->generateConfig()->isPrefillOnly(), test_case.max_new_tokens == 0);
+        EXPECT_EQ(recorder->reserve_calls, expected_calls);
+        const bool expected_reservation = test_case.expect_reserve_call && test_case.offer_reservation;
+        EXPECT_EQ(stream->hasHiddenStateCaptureReservation(), expected_reservation);
+        EXPECT_EQ(cancellation_count->load(), 0);
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+
+        if (test_case.rejection == Rejection::EXISTING_ERROR) {
+            stream->reportError(ErrorCode::INVALID_PARAMS, "existing request error");
+        } else if (test_case.rejection == Rejection::SCHEDULER_LENGTH) {
+            // enqueue rewrites reserveStep before the real FIFO length check.
+            engine->reserve_step_ = engine->model_config_.max_seq_len;
+        }
+        engine->enqueue(stream);
+        EXPECT_EQ(recorder->reserve_calls, expected_calls);
+        if (test_case.rejection == Rejection::NONE) {
+            EXPECT_FALSE(stream->hasError());
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 1);
+            EXPECT_EQ(stream->hasHiddenStateCaptureReservation(), expected_reservation);
+            EXPECT_EQ(cancellation_count->load(), 0);
+        } else {
+            EXPECT_TRUE(stream->hasError());
+            EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+            EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+            EXPECT_EQ(cancellation_count->load(), 1);
+            if (test_case.rejection == Rejection::EXISTING_ERROR) {
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(stream->stopReason(), "existing request error");
+            } else {
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
+            }
+        }
+        stream->cancelHiddenStateCapture();
+        stream->cancelHiddenStateCapture();
+        EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+        EXPECT_EQ(cancellation_count->load(), expected_reservation ? 1 : 0);
+        if (expected_reservation) {
+            EXPECT_FALSE(offered->active());
+            offered->cancel();
+            EXPECT_EQ(cancellation_count->load(), 1);
+        }
+        ASSERT_TRUE(engine->getScheduler().stop().ok());
+        recorder->next_reservation.reset();
+    }
+    // Keep the real per-item enqueue contract: a rejected sibling cannot roll
+    // back an admitted reservation. These checks reuse the same executor.
+    engine->reserve_step_                                = 0;
+    engine->model_config_.hidden_state_capture_layer_ids = {0};
+    recorder->reserve_error                              = {};
+    recorder->admission_code                             = Code::NONE_ERROR;
+    recorder->next_reservation                    = std::make_shared<HiddenStateCaptureReservation>([]() noexcept {});
+    auto query                                    = std::make_shared<GenerateInput>();
+    query->request_id                             = request_id++;
+    query->input_ids                              = torch::tensor({1, 2}, torch::kInt32);
+    query->generate_config                        = std::make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens        = 0;
+    query->generate_config->capture_hidden_states = true;
+    query->generate_config->reuse_cache           = false;
+    auto rejected                                 = std::make_shared<GenerateInput>(*query);
+    rejected->request_id                          = request_id++;
+    rejected->generate_config                     = std::make_shared<GenerateConfig>(*query->generate_config);
+    rejected->generate_config->reuse_cache        = true;
+    auto batch                                    = engine->enqueueMultiple({query, rejected});
+    ASSERT_EQ(batch.first, (std::vector<bool>{true, false}));
+    ASSERT_EQ(batch.second.size(), 2u);
+    EXPECT_FALSE(batch.second[0]->hasError());
+    EXPECT_TRUE(batch.second[0]->hasHiddenStateCaptureReservation());
+    EXPECT_EQ(batch.second[1]->statusInfo().code(), Code::INVALID_PARAMS);
+    EXPECT_FALSE(batch.second[1]->hasHiddenStateCaptureReservation());
+    auto queued = batch.second[0];
+    auto external = engine->makeStream(rejected);
+    engine->serving_device_health_ = std::make_shared<ServingDeviceHealth>();
+    engine->serving_device_health_->observeRuntimeResult({DeviceRuntimeDomain::CUDA, 700, 0, DeviceRuntimeOperation::EVENT_WAIT});
+    auto duplicate = queued;
+    engine->enqueue(duplicate);
+    EXPECT_NE(duplicate, queued);
+    EXPECT_EQ(duplicate->statusInfo().code(), Code::SERVICE_UNHEALTHY);
+    auto result = engine->batchEnqueue({queued, external});
+    ASSERT_EQ(result.size(), 2u);
+    EXPECT_NE(result[0], queued);
+    EXPECT_EQ(result[0]->statusInfo().code(), Code::SERVICE_UNHEALTHY);
+    EXPECT_EQ(result[1]->statusInfo().code(), Code::INVALID_PARAMS);
+    EXPECT_FALSE(queued->hasError());
+    EXPECT_TRUE(queued->hasHiddenStateCaptureReservation());
+    ASSERT_TRUE(engine->getScheduler().stop().ok());
+    EXPECT_FALSE(queued->hasHiddenStateCaptureReservation());
+    engine->serving_device_health_.reset();
+
+    for (const bool chunked : {false, true}) {
+        SCOPED_TRACE(chunked ? "chunked prefill" : "decode role");
+        engine->pd_sep_config.role_type = chunked ? RoleType::PDFUSION : RoleType::DECODE;
+        engine->runtime_config.fifo_scheduler_config.prefill_chunk_size = chunked ? 2 : 0;
+        recorder->reserve_calls.clear();
+        auto stream = engine->enqueue(query);
+        EXPECT_EQ(stream->statusInfo().code(), Code::INVALID_PARAMS);
+        EXPECT_TRUE(recorder->reserve_calls.empty());
+        EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+        EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+    }
+    engine->pd_sep_config.role_type                                 = RoleType::PDFUSION;
+    engine->runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
+    engine->executor_.reset();
+    auto stopped = engine->enqueue(query);
+    EXPECT_EQ(stopped->statusInfo().code(), Code::CANCELLED);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+}
+
 TEST_F(NormalEngineTest, testEnqueueMultipleRejectsMixedModesBeforeRoleFiltering) {
     CustomConfig config;
     config.role_type = RoleType::DECODE;

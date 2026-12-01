@@ -841,6 +841,151 @@ class ModelRpcClientTest(TestCase):
             ExceptionType.P2P_CONNECTOR_WORKER_READ_CANCELLED,
         )
 
+    def test_trans_input_round_trips_capture_independently_of_hidden_state_flags(self):
+        for capture in (False, True):
+            for return_hidden in (False, True):
+                for return_all in (False, True):
+                    with self.subTest(
+                        capture=capture, hidden=return_hidden, all=return_all
+                    ):
+                        config = GenerateConfig(
+                            max_new_tokens=7,
+                            capture_hidden_states=capture,
+                            reuse_cache=not capture,
+                            return_hidden_states=return_hidden,
+                            return_all_hidden_states=return_all,
+                            is_streaming=True,
+                        )
+                        before = config.model_dump()
+                        config_pb = self._round_trip_generate_config(config)
+                        self.assertEqual(config.model_dump(), before)
+                        self.assertEqual(config_pb.capture_hidden_states, capture)
+                        self.assertEqual(config_pb.return_hidden_states, return_hidden)
+                        self.assertEqual(config_pb.return_all_hidden_states, return_all)
+                        self.assertEqual(config_pb.reuse_cache, not capture)
+                        self.assertEqual(config_pb.max_new_tokens, 7)
+                        self.assertTrue(config_pb.is_streaming)
+                        self.assertFalse(config_pb.prefill_only)
+
+    def test_trans_input_round_trips_zero_token_capture_and_legacy_requests(self):
+        for capture in (False, True):
+            with self.subTest(capture=capture):
+                config = GenerateConfig(
+                    max_new_tokens=0,
+                    capture_hidden_states=capture,
+                    reuse_cache=not capture,
+                )
+                config_pb = self._round_trip_generate_config(config)
+                self.assertEqual(config_pb.capture_hidden_states, capture)
+                self.assertEqual(config_pb.reuse_cache, not capture)
+                self.assertEqual(config_pb.max_new_tokens, 0)
+                self.assertTrue(config_pb.prefill_only)
+                fields = {field.name for field, _ in config_pb.ListFields()}
+                self.assertEqual("capture_hidden_states" in fields, capture)
+
+    def _make_capture_batch_inputs(self, count):
+        inputs = [
+            self._make_generate_input(
+                GenerateConfig(
+                    max_new_tokens=0, capture_hidden_states=True, reuse_cache=False
+                )
+            )
+            for _ in range(count)
+        ]
+        for i, inp in enumerate(inputs):
+            inp.request_id = i + 1
+        return inputs
+
+    def _make_capture_batch_response(self, codes, message=""):
+        response = BatchGenerateOutputsPB()
+        for i, code in enumerate(codes):
+            result = response.results.add()
+            if code is not None:
+                result.error_info.error_code = code
+                result.error_info.error_message = message
+            else:
+                result.final_output.CopyFrom(_make_response(output_len=0))
+                result.final_output.flatten_output.aux_info[0].input_len = i + 1
+        return BatchGenerateOutputsPB.FromString(response.SerializeToString())
+
+    def test_capture_batch_keeps_exact_rejections_in_order(self):
+        bp = ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+        for nested in (False, True):
+            response = self._make_capture_batch_response([None, bp, None])
+            if nested:
+                failed = response.results[1]
+                failed.final_output.request_id = 2
+                failed.final_output.error_info.CopyFrom(failed.error_info)
+                failed.ClearField("error_info")
+            stub = MagicMock(BatchGenerateCall=AsyncMock(return_value=response))
+            client = self._make_batch_client()
+            inputs = self._make_capture_batch_inputs(3)
+            with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
+                results = asyncio.run(client.batch_generate(inputs, preserve_capture_backpressure=True))
+            self.assertEqual(results[0].generate_outputs[0].aux_info.input_len, 1)
+            self.assertEqual(results[1].exception_type, ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE)
+            self.assertEqual(results[2].generate_outputs[0].aux_info.input_len, 3)
+            stub.BatchGenerateCall.assert_awaited_once()
+
+    def test_capture_batch_is_atomic_for_ambiguous_and_non_capture_failures(self):
+        bp = ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+        for case, expected in (("cancel", ExceptionType.CANCELLED_ERROR),
+                               ("health", ExceptionType.SERVICE_UNHEALTHY), ("native", ExceptionType.UNKNOWN_ERROR),
+                               ("both", ExceptionType.EXECUTION_EXCEPTION), ("cardinality", ExceptionType.EXECUTION_EXCEPTION),
+                               ("tokens", ExceptionType.EXECUTION_EXCEPTION), ("unfinished", ExceptionType.EXECUTION_EXCEPTION)):
+            with self.subTest(case=case):
+                response = self._make_capture_batch_response([bp, None])
+                last = response.results[1]
+                if case in ("cancel", "health", "native"):
+                    last.ClearField("final_output")
+                    last.error_info.error_code = {
+                        "cancel": ErrorCodePB.CANCELLED,
+                        "health": ErrorCodePB.SERVICE_UNHEALTHY,
+                        "native": 8107,
+                    }[case]
+                    last.error_info.error_message = "HIDDEN_STATE_CAPTURE_BACKPRESSURE"
+                elif case == "both":
+                    last.error_info.error_code = bp
+                elif case == "cardinality":
+                    del response.results[1:]
+                elif case == "tokens":
+                    last.final_output.flatten_output.output_ids.CopyFrom(TensorPB(data_type=TensorPB.INT32, int32_data=b"abcd"))
+                else:
+                    last.final_output.flatten_output.finished[0] = False
+                stub = MagicMock(BatchGenerateCall=AsyncMock(return_value=response))
+                with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub), self.assertRaises(FtRuntimeException) as caught:
+                    asyncio.run(self._make_batch_client().batch_generate(self._make_capture_batch_inputs(2), allow_partial=True, preserve_capture_backpressure=True))
+                self.assertEqual(caught.exception.exception_type, expected)
+                stub.BatchGenerateCall.assert_awaited_once()
+
+    def test_capture_batch_requires_strict_inputs_before_submission(self):
+        client = self._make_batch_client()
+        for update in ({"reuse_cache": True}, {"capture_hidden_states": False}, {"max_new_tokens": 3}):
+            inputs = self._make_capture_batch_inputs(2)
+            inputs[1].generate_config = inputs[1].generate_config.model_copy(update=update)
+            with self.subTest(update=update), self.assertRaises(FtRuntimeException) as caught:
+                asyncio.run(client.batch_generate(inputs, preserve_capture_backpressure=True))
+            self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
+            client._channel_pool.get.assert_not_awaited()
+
+    def test_capture_batch_transport_failure_never_becomes_an_item_result(self):
+        for native, expected in ((8107, ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE),
+                                 (8216, ExceptionType.SERVICE_UNHEALTHY), (29, ExceptionType.UNKNOWN_ERROR),
+                                 (None, ExceptionType.MALLOC_ERROR)):
+            metadata = {} if native is None else {
+                "grpc-status-details-bin": ErrorDetailsPB(error_code=native).SerializeToString()
+            }
+            error = _FakeRpcError(StatusCode.RESOURCE_EXHAUSTED, metadata)
+            stub = MagicMock(BatchGenerateCall=AsyncMock(side_effect=error))
+            with self.subTest(native=native), patch(
+                "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub
+            ), self.assertRaises(FtRuntimeException) as caught:
+                asyncio.run(self._make_batch_client().batch_generate(
+                    self._make_capture_batch_inputs(2), preserve_capture_backpressure=True
+                ))
+            self.assertEqual(caught.exception.exception_type, expected)
+            stub.BatchGenerateCall.assert_awaited_once()
+
     def test_batch_generate_timeout_semantics(self):
         cases = (
             (0, [0, 0], None),
@@ -4744,6 +4889,9 @@ class FirstCauseRpcErrorTest(TestCase):
 
     def test_batch_pb_preserves_new_and_existing_application_codes(self):
         for code, expected in (
+            (ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE, ExceptionType.HIDDEN_STATE_CAPTURE_BACKPRESSURE),
+            (ErrorCodePB.SERVICE_UNHEALTHY, ExceptionType.SERVICE_UNHEALTHY),
+            (8107, ExceptionType.UNKNOWN_ERROR),
             (ErrorCodePB.MM_PROCESS_ERROR, ExceptionType.MM_PROCESS_ERROR),
             (ErrorCodePB.MALLOC_FAILED, ExceptionType.MALLOC_ERROR),
             (ErrorCodePB.CANCELLED, ExceptionType.CANCELLED),

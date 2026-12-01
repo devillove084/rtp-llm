@@ -21,6 +21,68 @@ namespace rtp_llm {
 
 class QueryConverterTest: public DeviceTestBase {};
 
+TEST_F(QueryConverterTest, CaptureFieldRoundTripsIndependentlyOfLegacyHiddenStateFlags) {
+    EXPECT_EQ(GenerateConfigPB::kPrefillOnlyFieldNumber, 76);
+    EXPECT_EQ(GenerateConfigPB::kCaptureHiddenStatesFieldNumber, 82);
+    GenerateConfigPB absent;
+    EXPECT_TRUE(absent.ParseFromString(""));
+    EXPECT_FALSE(absent.capture_hidden_states());
+
+    for (const bool capture : {false, true}) {
+        for (const bool return_hidden : {false, true}) {
+            for (const bool return_all : {false, true}) {
+                SCOPED_TRACE(capture);
+                SCOPED_TRACE(return_hidden);
+                SCOPED_TRACE(return_all);
+                GenerateConfigPB source;
+                source.set_max_new_tokens(7);
+                source.set_capture_hidden_states(capture);
+                source.set_reuse_cache(!capture);
+                source.set_return_hidden_states(return_hidden);
+                source.set_return_all_hidden_states(return_all);
+                source.set_is_streaming(true);
+                GenerateConfigPB received;
+                ASSERT_TRUE(received.ParseFromString(source.SerializeAsString()));
+
+                const auto config = QueryConverter::transGenerateConfig(&received);
+                EXPECT_EQ(config->capture_hidden_states, capture);
+                EXPECT_EQ(config->return_hidden_states, return_hidden);
+                EXPECT_EQ(config->return_all_hidden_states, return_all);
+                EXPECT_EQ(config->reuse_cache, !capture);
+                EXPECT_EQ(config->max_new_tokens, 7);
+                EXPECT_TRUE(config->is_streaming);
+                EXPECT_FALSE(config->isPrefillOnly());
+                EXPECT_FALSE(received.prefill_only());
+            }
+        }
+    }
+}
+
+TEST_F(QueryConverterTest, ZeroTokenCapturePreservesLegacyRequestsWithoutNewFlag) {
+    for (const bool prefill_only : {false, true}) {
+        for (const bool capture : {false, true}) {
+            SCOPED_TRACE(prefill_only);
+            SCOPED_TRACE(capture);
+            GenerateConfigPB source;
+            source.set_max_new_tokens(0);
+            source.set_prefill_only(prefill_only);
+            if (capture) {
+                source.set_capture_hidden_states(true);
+            }
+            source.set_reuse_cache(!capture);
+            GenerateConfigPB received;
+            ASSERT_TRUE(received.ParseFromString(source.SerializeAsString()));
+
+            const auto config = QueryConverter::transGenerateConfig(&received);
+            EXPECT_EQ(config->capture_hidden_states, capture);
+            EXPECT_EQ(config->reuse_cache, !capture);
+            EXPECT_TRUE(config->isPrefillOnly());
+            EXPECT_FALSE(config->return_hidden_states);
+            EXPECT_FALSE(config->return_all_hidden_states);
+        }
+    }
+}
+
 TEST_F(QueryConverterTest, RejectInvalidCompactLogprobsBeforeStreamCreation) {
     for (const int invalid_case : {0, 1, 2, 3}) {
         GenerateInputPB input;

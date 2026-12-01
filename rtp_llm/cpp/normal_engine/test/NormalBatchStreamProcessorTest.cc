@@ -283,13 +283,86 @@ TEST_F(NormalBatchStreamProcessorTest, testDispatchWorkersOnlyCreatedOnOutputRan
     }
 }
 
-TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors) {
+TEST_P(OutputDispatchTest, testGenerationCaptureDoesNotSkipLmHeadOrSampling) {
+    class CaptureModel: public ModelBase {
+    public:
+        GptModelOutputs forward(const GptModelInputs& inputs) override {
+            ++forward_count;
+            EXPECT_EQ(inputs.capture_hidden_states, expected_capture);
+            EXPECT_FALSE(inputs.skip_lm_head);
+            GptModelOutputs output;
+            output.logits = torch::zeros({inputs.lm_output_indexes.size(0), 128},
+                                         torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+            output.logits.select(1, 17).fill_(100.0f);
+            return output;
+        }
+
+        bool expected_capture = false;
+        int  forward_count    = 0;
+    };
+
+    struct TestCase {
+        bool capture;
+        bool reuse;
+        bool admitted;
+    };
+    const TestCase cases[] = {
+        {false, true, false}, {true, false, true}, {true, true, false}, {true, false, false}, {true, true, true}};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(testing::Message() << "capture=" << test_case.capture << " reuse=" << test_case.reuse
+                                        << " admitted=" << test_case.admitted);
+        auto params                                         = makeExecutorParams(GetParam());
+        params.model_config_.hidden_state_capture_layer_ids = {0};
+        params.pd_sep_config.role_type                      = RoleType::PDFUSION;
+        NormalExecutor executor(params, nullptr);
+        executor.setBatchProcessor(std::make_unique<NormalBatchStreamProcessor>(params.model_config_,
+                                                                                params.pd_sep_config,
+                                                                                params.profiling_debug_logging_config,
+                                                                                CacheConfig(),
+                                                                                false,
+                                                                                GetParam()));
+        auto  model             = std::make_unique<CaptureModel>();
+        auto* observed_model    = model.get();
+        model->expected_capture = test_case.capture && !test_case.reuse && test_case.admitted;
+        executor.setModel(std::move(model));
+
+        ResourceContext resource_context;
+        resource_context.role_type                    = RoleType::PDFUSION;
+        auto query                                    = std::make_shared<GenerateInput>();
+        query->input_ids                              = hostIntBuffer({1, 2});
+        query->generate_config                        = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens        = 1;
+        query->generate_config->capture_hidden_states = test_case.capture;
+        query->generate_config->reuse_cache           = test_case.reuse;
+        query->generate_config->top_k                 = 1;
+        auto stream                                   = std::make_shared<NormalGenerateStream>(
+            query, params.model_config_, params.runtime_config, resource_context, nullptr);
+        if (test_case.admitted) {
+            stream->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
+        }
+        ASSERT_FALSE(stream->hasError());
+        stream->generate_status_->status = StreamState::RUNNING;
+
+        ASSERT_TRUE(executor.process(ScheduleOutput{{stream}}).ok());
+        EXPECT_EQ(observed_model->forward_count, 1);
+        ASSERT_FALSE(stream->hasError());
+        EXPECT_EQ(stream->outputTokenLen(), 1);
+        EXPECT_EQ(stream->seqLength(), 3);
+        auto output = stream->nextOutput();
+        ASSERT_TRUE(output.ok());
+        ASSERT_EQ(output.value().generate_outputs.size(), 1u);
+        EXPECT_TRUE(output.value().generate_outputs[0].finished);
+        EXPECT_EQ(toVec<int32_t>(output.value().generate_outputs[0].output_ids), (std::vector<int32_t>{17}));
+    }
+}
+
+TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesStreamErrors) {
     class CaptureModel: public ModelBase {
     public:
         GptModelOutputs forward(const GptModelInputs& inputs) override {
             ++forward_count;
             EXPECT_EQ(inputs.skip_lm_head, expected_prefill_only);
-            EXPECT_EQ(inputs.capture_hidden_states, expected_prefill_only);
+            EXPECT_FALSE(inputs.capture_hidden_states);  // This gatherer is configured for warmup.
             GptModelOutputs output;
             output.generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
             // No logits at all for target-only prefill: entering the sampler is a regression.
@@ -300,12 +373,7 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors
             return output;
         }
 
-        std::optional<std::string> takeDeferredHiddenStateCaptureError() override {
-            return fail_capture ? std::make_optional<std::string>("capture publication failed") : std::nullopt;
-        }
-
         bool expected_prefill_only = true;
-        bool fail_capture          = false;
         int  forward_count         = 0;
     };
 
@@ -316,17 +384,14 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors
         bool        first_has_error;
         bool        second_is_decode;
         bool        expected_prefill_only;
-        bool        fail_capture;
     };
     const std::vector<TestCase> cases = {
-        {"prefill-only", 0, 0, false, false, true, false},
-        {"failed-generation-before-prefill", 1, 0, true, false, true, false},
-        {"failed-prefill-before-generation", 0, 1, true, false, false, false},
-        {"failed-prefill-before-decode-generation", 0, 1, true, true, false, false},
-        {"decode-prefill-precedes-context-generation", 1, 0, false, true, true, false},
-        {"decode-generation-precedes-context-prefill", 0, 1, false, true, false, false},
-        {"capture-failure", 0, 0, false, false, true, true},
-        {"capture-failure-preserves-existing-error", 1, 0, true, false, true, true},
+        {"prefill-only", 0, 0, false, false, true},
+        {"failed-generation-before-prefill", 1, 0, true, false, true},
+        {"failed-prefill-before-generation", 0, 1, true, false, false},
+        {"failed-prefill-before-decode-generation", 0, 1, true, true, false},
+        {"decode-prefill-precedes-context-generation", 1, 0, false, true, true},
+        {"decode-generation-precedes-context-prefill", 0, 1, false, true, false},
     };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
@@ -342,7 +407,6 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors
         auto  model                  = std::make_unique<CaptureModel>();
         auto* observed_model         = model.get();
         model->expected_prefill_only = test_case.expected_prefill_only;
-        model->fail_capture          = test_case.fail_capture;
         executor.setModel(std::move(model));
 
         ResourceContext resource_context;
@@ -372,11 +436,7 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors
             EXPECT_EQ(first->statusInfo().code(), ErrorCode::INVALID_PARAMS);
             EXPECT_EQ(first->stopReason(), "original request error");
         }
-        if (test_case.fail_capture) {
-            EXPECT_EQ(second->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
-            EXPECT_EQ(second->stopReason(), "capture publication failed");
-            EXPECT_FALSE(second->hasOutput());
-        } else if (test_case.second_is_decode && !test_case.first_has_error) {
+        if (test_case.second_is_decode && !test_case.first_has_error) {
             // Mixed batches still forward for collective alignment, but may not publish success.
             EXPECT_EQ(first->statusInfo().code(), ErrorCode::INVALID_PARAMS);
             EXPECT_EQ(second->statusInfo().code(), ErrorCode::INVALID_PARAMS);
@@ -395,6 +455,186 @@ TEST_P(OutputDispatchTest, testExecutorUsesGatheredModeAndPreservesCaptureErrors
                 EXPECT_EQ(output.value().generate_outputs[0].output_ids.sizes(), (torch::IntArrayRef{1, 0}));
                 EXPECT_EQ(second->generationPrefillCudaGraphStatus(), GenerationPrefillCudaGraphStatus::REPLAYED);
             }
+        }
+    }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, gatherCaptureRequiresHomogeneousFirstFullContexts) {
+    struct StreamMode {
+        bool      capture        = true;
+        bool      context        = true;
+        int       max_new_tokens = 4;
+        int       prefix         = 0;
+        bool      failed         = false;
+        bool      admitted       = true;
+        ErrorCode expected_error = ErrorCode::NONE_ERROR;
+    };
+    struct TestCase {
+        const char*             name;
+        std::vector<StreamMode> modes;
+        bool                    capture;
+        bool                    skip_lm_head          = false;
+        bool                    mixed_execution_modes = false;
+        bool                    warmup                = false;
+        bool                    fake_query            = false;
+        bool                    fake_stream           = false;
+        bool                    chunked               = false;
+        bool                    verify                = false;
+        RoleType                role                  = RoleType::PDFUSION;
+    };
+    const std::vector<TestCase> cases = {
+        {"empty", {}, false},
+        {"two-explicit-pdfusion", {{}, {}}, true},
+        {"two-explicit-prefill", {{}, {}}, true, false, false, false, false, false, false, false, RoleType::PREFILL},
+        {"ordinary-context", {{false}, {false}}, false},
+        {"zero-token", {{false, true, 0}, {false, true, 0}}, true, true},
+        // Positive-token capture stays best-effort; only zero/positive execution
+        // mode conflicts reject the batch with INVALID_PARAMS.
+        {"capture-before-ordinary", {{true}, {false}}, false},
+        {"ordinary-before-capture", {{false}, {true}}, false},
+        {"capture-and-zero-token", {{true}, {false, true, 0}}, false, false, true},
+        {"capture-with-decode", {{true}, {true, false}}, false},
+        {"decode-only", {{true, false}, {true, false}}, false},
+        {"capture-with-error-row", {{true}, {true, true, 4, 0, true}}, false},
+        {"error-row-before-capture", {{true, true, 4, 0, true}, {true}}, false},
+        {"all-errored", {{true, true, 4, 0, true}}, false},
+        {"partial-prefix", {{true, true, 4, 1}}, false},
+        {"chunk-window", {{}}, false, false, false, false, false, false, true},
+        {"verify", {{}}, false, false, false, false, false, false, false, true},
+        {"warmup", {{}, {}}, false, false, false, true},
+        {"fake-query", {{}, {}}, false, false, false, false, true},
+        {"fake-stream", {{}, {}}, false, false, false, false, false, true},
+        {"decode-role", {{}}, false, false, false, false, false, false, false, false, RoleType::DECODE},
+        {"generation-without-admission", {{true, true, 4, 0, false, false}}, false},
+        {"bare-zero-without-admission", {{false, true, 0, 0, false, false}}, false, true},
+        {"bare-zero-with-unadmitted-sibling", {{false, true, 0}, {false, true, 0, 0, false, false}}, false, true},
+        {"strict-zero", {{true, true, 0}, {true, true, 0}}, true, true},
+        {"strict-zero-without-admission",
+         {{true, true, 0, 0, false, false, ErrorCode::EXECUTION_EXCEPTION}},
+         false,
+         true},
+        {"strict-with-unadmitted-bare-zero",
+         {{true, true, 0, 0, false, true, ErrorCode::EXECUTION_EXCEPTION}, {false, true, 0, 0, false, false}},
+         false,
+         true},
+        {"strict-with-original-error",
+         {{true, true, 0, 0, false, true, ErrorCode::EXECUTION_EXCEPTION}, {true, true, 0, 0, true}},
+         false,
+         true},
+        {"strict-partial-prefix", {{true, true, 0, 1, false, true, ErrorCode::EXECUTION_EXCEPTION}}, false, true},
+        {"strict-and-positive-token", {{true}, {true, true, 0}}, false, false, true},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        ModelConfig model_config;
+        model_config.max_seq_len                    = 128;
+        model_config.vocab_size                     = 128;
+        model_config.input_vocab_size               = 128;
+        model_config.num_layers                     = 1;
+        model_config.hidden_state_capture_layer_ids = {0};
+        ResourceContext resource_context;
+        resource_context.role_type = test_case.role;
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type = test_case.role;
+        std::list<GenerateStreamPtr>                  streams;
+        std::vector<HiddenStateCaptureReservationPtr> reservations;
+        auto                                          cancellations   = std::make_shared<size_t>(0);
+        size_t                                        admitted_count  = 0;
+        int64_t                                       expected_tokens = 0;
+        size_t                                        stream_index    = 0;
+        for (const auto& mode : test_case.modes) {
+            auto query = std::make_shared<GenerateInput>();
+            query->input_ids =
+                hostIntBuffer(stream_index++ == 0 ? std::vector<int32_t>{1, 2, 3} : std::vector<int32_t>{4, 5});
+            query->fake_query                             = test_case.fake_query;
+            query->generate_config                        = std::make_shared<GenerateConfig>();
+            query->generate_config->max_new_tokens        = mode.max_new_tokens;
+            query->generate_config->capture_hidden_states = mode.capture;
+            query->generate_config->reuse_cache           = false;
+            auto stream =
+                std::make_shared<NormalGenerateStream>(query, model_config, RuntimeConfig{}, resource_context, nullptr);
+            ASSERT_FALSE(stream->hasError());
+            stream->generate_status_->status = StreamState::RUNNING;
+            stream->setIsContextStream(mode.context);
+            stream->setReuseLength(mode.prefix);
+            stream->setIsFakeStream(test_case.fake_stream);
+            if (test_case.chunked) {
+                stream->setChunkSize(2);
+            }
+            if (test_case.verify) {
+                stream->setScoreLen(2);
+            }
+            if (mode.failed) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "original error");
+            }
+            // Match the executor fixture's preset admission, including stale
+            // reservations that gather must cancel when the batch is ineligible.
+            HiddenStateCaptureReservationPtr reservation;
+            if (mode.admitted && (mode.capture || mode.max_new_tokens == 0)) {
+                reservation =
+                    std::make_shared<HiddenStateCaptureReservation>([cancellations]() noexcept { ++*cancellations; });
+                stream->setHiddenStateCaptureReservation(reservation);
+                ASSERT_TRUE(reservation->active());
+                ASSERT_TRUE(stream->hasHiddenStateCaptureReservation());
+                ++admitted_count;
+            }
+            reservations.push_back(std::move(reservation));
+            expected_tokens += mode.context ? stream->contextLength() : 1;
+            streams.push_back(stream);
+        }
+        NormalBatchStreamProcessor processor(
+            model_config, pd_sep_config, ProfilingDebugLoggingConfig{}, CacheConfig{}, test_case.warmup);
+        TensorHolder       holder;
+        const StreamGroups groups(streams);
+        EXPECT_EQ(*cancellations, 0u);
+        auto result = processor.gatherModelInput(groups, holder);
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_EQ(result->combo_tokens.numel(), expected_tokens);
+        EXPECT_EQ(result->skip_lm_head, test_case.skip_lm_head);
+        EXPECT_EQ(result->capture_hidden_states, test_case.capture);
+        EXPECT_FALSE(result->is_target_verify);
+        EXPECT_EQ(*cancellations, test_case.capture ? 0u : admitted_count);
+        size_t index = 0;
+        for (const auto& stream : streams) {
+            const auto& mode        = test_case.modes[index];
+            const auto& reservation = reservations[index++];
+            EXPECT_EQ(stream->hasHiddenStateCaptureReservation(), test_case.capture && bool(reservation));
+            if (reservation) {
+                EXPECT_EQ(reservation->active(), test_case.capture);
+            }
+            if (mode.failed) {
+                EXPECT_TRUE(stream->hasError());
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
+                EXPECT_EQ(stream->stopReason(), "original error");
+            } else if (test_case.mixed_execution_modes) {
+                EXPECT_TRUE(stream->hasError());
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_EQ(stream->stopReason(), kMixedExecutionModeBatchError);
+            } else {
+                EXPECT_EQ(stream->hasError(), mode.expected_error != ErrorCode::NONE_ERROR);
+                EXPECT_EQ(stream->statusInfo().code(), mode.expected_error);
+                if (mode.expected_error == ErrorCode::EXECUTION_EXCEPTION) {
+                    EXPECT_TRUE(stream->generateConfig()->requiresHiddenStateCaptureAdmission());
+                    EXPECT_EQ(stream->stopReason(), "required hidden-state capture was disabled by the gathered batch");
+                }
+            }
+        }
+        for (const auto& stream : streams) {
+            stream->cancelHiddenStateCapture();
+            stream->cancelHiddenStateCapture();
+            EXPECT_FALSE(stream->hasHiddenStateCaptureReservation());
+        }
+        for (const auto& reservation : reservations) {
+            if (reservation) {
+                EXPECT_FALSE(reservation->active());
+            }
+        }
+        EXPECT_EQ(*cancellations, admitted_count);
+        if (test_case.capture) {
+            EXPECT_EQ(result->sequence_lengths.numel(), 0);
+            EXPECT_EQ(toVec<int32_t>(result->prefix_lengths), (std::vector<int32_t>{0, 0}));
+            EXPECT_EQ(toVec<int32_t>(result->input_lengths), (std::vector<int32_t>{3, 2}));
+            EXPECT_EQ(toVec<int32_t>(result->combo_tokens), (std::vector<int32_t>{1, 2, 3, 4, 5}));
         }
     }
 }
@@ -618,14 +858,14 @@ TEST_P(NormalBatchStreamProcessorPrefillOnlyTest, prefillOnlySkipsLmHeadAndDispa
     auto         model_input = processor.gatherModelInput(stream_groups, holder);
     ASSERT_TRUE(model_input.ok());
     EXPECT_TRUE(model_input->skip_lm_head);
-    EXPECT_TRUE(model_input->capture_hidden_states);
+    EXPECT_FALSE(model_input->capture_hidden_states);
     EXPECT_EQ(model_input->combo_tokens.numel(), 5);
 
     for (int i = 0; i < 2; ++i) {
         if (requested_status.has_value()) {
-            ASSERT_TRUE(processor.dispatchPrefillOnly(stream_groups, *requested_status).ok());
+            ASSERT_TRUE(processor.dispatchPrefillOnly(stream_groups, {}, *requested_status).ok());
         } else {
-            ASSERT_TRUE(processor.dispatchPrefillOnly(stream_groups).ok());
+            ASSERT_TRUE(processor.dispatchPrefillOnly(stream_groups, {}).ok());
         }
     }
     for (const auto& [stream, input_length] : expected) {
@@ -653,6 +893,44 @@ TEST_P(NormalBatchStreamProcessorPrefillOnlyTest, prefillOnlySkipsLmHeadAndDispa
         auto finished = stream->nextOutput();
         ASSERT_FALSE(finished.ok());
         EXPECT_EQ(finished.status().code(), ErrorCode::FINISHED);
+    }
+}
+
+TEST_F(NormalBatchStreamProcessorTest, prefillOnlyRequiresSubmissionForEachStrictRequestId) {
+    const auto model_config = makeLogprobsModelConfig(128);
+    auto processor = makeLogprobsProcessor(model_config);
+    auto make_stream = [&](int64_t id, bool strict) {
+        auto stream = makeLogprobsStream(model_config, 0, false);
+        stream->generateInput()->request_id = id;
+        stream->generateConfig()->capture_hidden_states = strict;
+        if (strict) {
+            stream->generateConfig()->reuse_cache = false;
+            stream->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>([]() noexcept {}));
+        }
+        return stream;
+    };
+    auto dropped = make_stream(41, true);
+    auto bare = make_stream(42, false);
+    auto submitted = make_stream(43, true);
+    auto failed = make_stream(44, true);
+    failed->reportError(ErrorCode::SERVICE_UNHEALTHY, "original device fault");
+    StreamGroups batch({dropped, bare, submitted, failed});
+    ASSERT_TRUE(processor->dispatchPrefillOnly(batch, {43}).ok());
+    for (const auto& stream : {bare, submitted}) {
+        auto output = stream->nextOutput(10);
+        ASSERT_TRUE(output.ok());
+        ASSERT_EQ(output.value().generate_outputs.size(), 1u);
+        EXPECT_TRUE(output.value().generate_outputs[0].finished);
+        EXPECT_EQ(output.value().generate_outputs[0].output_ids.numel(), 0);
+    }
+    auto error = dropped->nextOutput(10);
+    ASSERT_FALSE(error.ok());
+    EXPECT_EQ(error.status().code(), ErrorCode::EXECUTION_EXCEPTION);
+    EXPECT_FALSE(dropped->hasEvent(StreamEvents::GenerateDone));
+    EXPECT_EQ(failed->statusInfo().code(), ErrorCode::SERVICE_UNHEALTHY);
+    EXPECT_EQ(failed->stopReason(), "original device fault");
+    for (const auto& stream : {dropped, bare, submitted, failed}) {
+        EXPECT_EQ(stream->outputTokenLen(), 0);
     }
 }
 
@@ -747,7 +1025,7 @@ TEST_F(NormalBatchStreamProcessorTest, gatherExecutionModesPreserveFlagsAndError
         ASSERT_TRUE(model_input.ok());
         EXPECT_EQ(model_input->combo_tokens.numel(), expected_tokens);
         EXPECT_EQ(model_input->skip_lm_head, test_case.prefill_only);
-        EXPECT_EQ(model_input->capture_hidden_states, test_case.prefill_only);
+        EXPECT_FALSE(model_input->capture_hidden_states);
         for (const auto& stream : streams) {
             if (test_case.existing_error && stream == streams.front()) {
                 EXPECT_EQ(stream->statusInfo().code(), ErrorCode::EXECUTION_EXCEPTION);
