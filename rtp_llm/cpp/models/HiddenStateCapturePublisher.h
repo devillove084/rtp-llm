@@ -33,9 +33,9 @@ struct HiddenStateCaptureStats {
 };
 
 // Per-owner quota lasts until local completion; Mooncake also requires confirmed source-key removal.
-// Bytes include retained packed source, IDs, request metadata and store tensors.
-// Allocator/container overhead, transient
-// quantization workspace and store-internal staging require extra headroom.
+// This is a logical payload budget (retained source storage, IDs, metadata and encoded fields),
+// not a peak host/device memory limit. Mixed CPU encoding also needs staged BF16 inputs,
+// concurrent quantization scratch and compression/allocator headroom outside this ledger.
 struct HiddenStateCaptureLimits {
     int64_t max_inflight_samples{64};
     int64_t max_inflight_bytes{1073741824};
@@ -57,11 +57,15 @@ public:
                                 kmonitor::MetricsReporterPtr metrics_reporter,
                                 HiddenStateCaptureLimits     limits               = {},
                                 std::vector<int64_t>         layer_ids            = {},
-                                HiddenStateCaptureStorageConfig storage = {});
+                                HiddenStateCaptureStorageConfig storage = {},
+                                std::string mixed_file_stage = {});
     ~HiddenStateCapturePublisher();
 
     HiddenStateCapturePublisher(const HiddenStateCapturePublisher&)            = delete;
     HiddenStateCapturePublisher& operator=(const HiddenStateCapturePublisher&) = delete;
+
+    // Called at startup under the GIL; inherited declarations cannot certify a different forward.
+    static std::string resolveMixedFileStage(pybind11::handle model);
 
     HiddenStateCaptureAdmissionResult tryReserve(int64_t request_id, int64_t valid_tokens, bool strict = false);
     int64_t                          inflightSamples() const;
@@ -183,7 +187,8 @@ private:
     void markTrace(const char* name, const pybind11::list& keys, int64_t ts_ns, int64_t origin_tid = 0) const;
     void workerLoop() noexcept;
     void processTask(const std::shared_ptr<PublishTask>& task);
-    bool payloadBytes(int64_t tokens, int64_t& bytes, int64_t* store_bytes = nullptr) const;
+    bool payloadBytes(int64_t tokens, int64_t& bytes, int64_t* store_bytes = nullptr,
+                      int64_t samples = 1, PublishMetrics* metrics = nullptr) const;
     bool retainedBytes(const PublishTask& task, int64_t& bytes) const;
     bool flushStore(FailureStage stage = FailureStage::STORE);
     void          releaseLocalPayloads(PublishTask& task);
@@ -226,6 +231,10 @@ private:
     const bool                    owner_;
     const HiddenStateCaptureStorageConfig storage_;
     const std::string             file_store_dir_;
+    const bool                    mixed_file_;
+    const std::string             mixed_file_stage_;
+    const int64_t                 fp8_layers_;
+    const int64_t                 fp4_layers_;
     const bool                    fused_file_fp8_{false};
     const bool                    trace_enabled_;
     std::string                   store_key_namespace_;

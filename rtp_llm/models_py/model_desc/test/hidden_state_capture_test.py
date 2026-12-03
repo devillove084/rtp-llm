@@ -718,23 +718,19 @@ class HiddenStateCaptureTest(unittest.TestCase):
         self.assertEqual(output.capture_error, "RuntimeError: pack range close failure")
 
     def test_context_packs_layers_in_configured_order(self) -> None:
-        model = _CaptureModel([2, 0])
-        capture = model.capture_context(True)
-        layer0 = torch.tensor([[1.0, 2.0]])
-        layer1 = torch.tensor([[3.0, 4.0]])
-        layer2 = torch.tensor([[5.0, 6.0]])
+        layers = [torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0, 4.0]]), torch.tensor([[5.0, 6.0]])]
         final_hidden_states = torch.tensor([[7.0, 8.0]])
-
-        capture.capture_layer(0, layer0)
-        capture.capture_layer(1, layer1)
-        capture.capture_layer(2, layer2)
-        outputs = capture.finalize(final_hidden_states)
-        torch.testing.assert_close(outputs.hidden_states, final_hidden_states)
-        torch.testing.assert_close(
-            outputs.captured_hidden_states,
-            torch.cat((layer2, layer0, final_hidden_states), dim=-1),
-        )
-        self.assertEqual(outputs.captured_hidden_states.shape[-1], 6)
+        for ids in ([2, 0], [1, 2, 0]):
+            with self.subTest(ids=ids):
+                capture = _CaptureModel(ids).capture_context(True)
+                for i, layer in enumerate(layers):
+                    capture.capture_layer(i, layer)
+                outputs = capture.finalize(final_hidden_states)
+                torch.testing.assert_close(outputs.hidden_states, final_hidden_states)
+                torch.testing.assert_close(
+                    outputs.captured_hidden_states,
+                    torch.cat([layers[i] for i in ids] + [final_hidden_states], dim=-1),
+                )
 
     def test_capture_layer_error_discards_partial_capture_and_is_forward_local(
         self,
@@ -1123,6 +1119,7 @@ class HiddenStateCaptureTest(unittest.TestCase):
 
     def test_qwen_capture_uses_configured_order_and_post_final_norm(self) -> None:
         model = _make_qwen_model([2, 0])
+        self.assertEqual(vars(type(model))["hidden_state_capture_aux_stage"], "block_output")
         inputs = _make_inputs([1, 2], capture_hidden_states=True)
 
         outputs = model.forward(inputs, fmha_impl=object())
@@ -1242,6 +1239,7 @@ class HiddenStateCaptureTest(unittest.TestCase):
 
     def test_kimi_linear_capture_uses_hidden_plus_residual_and_post_norm(self) -> None:
         model = _make_kimi_linear_model([1, 0])
+        self.assertNotEqual(vars(type(model)).get("hidden_state_capture_aux_stage"), "block_output")
         inputs = _make_inputs([1, 2], capture_hidden_states=True)
 
         outputs = _forward_kimi(model, inputs)
@@ -1273,6 +1271,7 @@ class HiddenStateCaptureTest(unittest.TestCase):
 
     def test_qwen3vl_capture_is_after_deepstack_and_in_configured_order(self) -> None:
         model = _make_qwen3vl_model([1, 0])
+        self.assertNotEqual(vars(type(model)).get("hidden_state_capture_aux_stage"), "block_output")
         inputs = _make_vl_inputs(capture_hidden_states=True)
 
         outputs = model.forward(inputs, fmha_impl=object())
@@ -1300,6 +1299,7 @@ class HiddenStateCaptureTest(unittest.TestCase):
 
     def test_qwen3vl_moe_capture_includes_deepstack_and_residual(self) -> None:
         model = _make_qwen3vl_moe_model([1, 0])
+        self.assertNotEqual(vars(type(model)).get("hidden_state_capture_aux_stage"), "block_output")
         inputs = _make_vl_inputs(capture_hidden_states=True)
 
         outputs = model.forward(inputs, fmha_impl=object())

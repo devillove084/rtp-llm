@@ -166,6 +166,42 @@ bool isFatalCapturePythonException(py::handle error, bool& allocation) {
     return !dist_error.is_none() && py::isinstance(error, dist_error);
 }
 
+constexpr char kBlockOutput[] = "block_output";
+
+// The file store takes one entire batch. Build its expected positional receipts before
+// any key can be committed, sharing the codec's field layout across equal-length samples.
+struct MixedFileBatch {
+    explicit MixedFileBatch(const HiddenStateCaptureStorageConfig& storage, int64_t width, const std::string& stage):
+        wire(py::module_::import("rtp_llm.utils.hidden_state_file_codec")),
+        codec(storage.compression == "none" ? "raw" : "zstd"), width(width) {
+        for (const auto& slot : storage.aux_layers) {
+            aux_layers.append(py::dict(py::arg("layer_id") = slot.layer_id, py::arg("dtype") = slot.dtype,
+                                       py::arg("stage") = stage));
+        }
+    }
+
+    void addLength(int64_t length) {
+        py::int_ t(length);
+        lengths.append(t);
+        if (!receipts.contains(t)) {
+            auto doc = wire.attr("mixed_metadata")(aux_layers, t, width, codec);
+            py::dict shapes, dtypes;
+            for (auto field : wire.attr("field_specs")(doc)) {
+                auto spec = py::cast<py::tuple>(field);
+                shapes[spec[0]] = py::tuple(spec[1]);
+                dtypes[spec[0]] = spec[2];
+            }
+            receipts[t] = py::dict(py::arg("shapes") = shapes, py::arg("dtypes") = dtypes);
+        }
+    }
+
+    py::object wire;
+    const char* codec;
+    int64_t width;
+    py::list aux_layers, lengths;
+    py::dict receipts;
+};
+
 }  // namespace
 
 class HiddenStateCapturePublisher::CaptureFailure final: public std::runtime_error {
@@ -341,6 +377,13 @@ decltype(auto) HiddenStateCapturePublisher::perform(FailureStage       failure_s
     }
 }
 
+std::string HiddenStateCapturePublisher::resolveMixedFileStage(py::handle model) {
+    // A subclass may replace forward without replacing the canonical hook (or vice versa).
+    // Only a declaration on the concrete model class certifies both for this producer.
+    auto stage = py::type::of(model).attr("__dict__").attr("get")("hidden_state_capture_aux_stage");
+    return PyUnicode_CheckExact(stage.ptr()) && stage.cast<std::string>() == kBlockOutput ? kBlockOutput : "";
+}
+
 HiddenStateCapturePublisher::HiddenStateCapturePublisher(int64_t                      layer_count,
                                                          int64_t                      hidden_size,
                                                          HiddenStateCaptureDtype      capture_dtype,
@@ -350,7 +393,8 @@ HiddenStateCapturePublisher::HiddenStateCapturePublisher(int64_t                
                                                          kmonitor::MetricsReporterPtr metrics_reporter,
                                                          HiddenStateCaptureLimits     limits,
                                                          std::vector<int64_t>         layer_ids,
-                                                         HiddenStateCaptureStorageConfig storage):
+                                                         HiddenStateCaptureStorageConfig storage,
+                                                         std::string mixed_file_stage):
     layer_count_(layer_count),
     layer_ids_(std::move(layer_ids)),
     hidden_size_(hidden_size),
@@ -361,8 +405,15 @@ HiddenStateCapturePublisher::HiddenStateCapturePublisher(int64_t                
     owner_(owner),
     storage_(std::move(storage)),
     file_store_dir_(storage_.resolvedStorageDir()),
+    mixed_file_(storage_.usesMixedFileFormat()),
+    mixed_file_stage_(std::move(mixed_file_stage)),
+    fp8_layers_(mixed_file_ ? std::count_if(storage_.aux_layers.begin(), storage_.aux_layers.end(),
+                                            [](const auto& s) { return s.dtype == "fp8_e4m3"; }) :
+                              (capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3 ? layer_count_ : 0)),
+    fp4_layers_(std::count_if(storage_.aux_layers.begin(), storage_.aux_layers.end(),
+                              [](const auto& s) { return s.dtype == "nvfp4"; })),
 #if USING_CUDA
-    fused_file_fp8_(owner_ && !file_store_dir_.empty() && capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3
+    fused_file_fp8_(owner_ && !mixed_file_ && !file_store_dir_.empty() && capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3
                     && std::string_view(envOrEmpty("RTP_HIDDEN_STATE_CAPTURE_FUSED_FP8")) == "1"),
 #endif
     trace_enabled_(*envOrEmpty("RTP_HIDDEN_STATE_CAPTURE_TRACE_DIR") != 0),
@@ -370,9 +421,16 @@ HiddenStateCapturePublisher::HiddenStateCapturePublisher(int64_t                
     capture_enabled_metric_ = registerKmonStatusMetric(metrics_reporter_, "rtp_llm_hidden_state_capture_enabled");
     capture_broken_metric_  = registerKmonStatusMetric(metrics_reporter_, "rtp_llm_hidden_state_capture_broken");
     reservation_lifetime_->publisher = this;
+    if (mixed_file_ && mixed_file_stage_ != kBlockOutput) {
+        completeFailure("mixed file capture requires a verified block_output stage", FailureStage::INITIALIZATION,
+                        FailureDisposition::HARD_CONTRACT, "publisher configuration");
+        return;
+    }
     int64_t bytes                    = 0;
     if (limits_.max_inflight_samples <= 0 || limits_.max_inflight_bytes <= 0 || limits_.max_inflight_tokens <= 0
-        || limits_.max_pending_batches <= 0 || limits_.poll_interval_ms <= 0 || !payloadBytes(1, bytes)
+        || limits_.max_pending_batches <= 0 || limits_.poll_interval_ms <= 0
+        || !storage_.validAuxPlan(layer_ids_, hidden_size_, capture_dtype_)
+        || (mixed_file_ && model_dtype_ != torch::kBFloat16) || !payloadBytes(1, bytes)
         || layer_ids_.size() != static_cast<size_t>(layer_count_)
         || std::any_of(layer_ids_.begin(), layer_ids_.end(), [](int64_t id) { return id < 0; })
         || std::unordered_set<int64_t>(layer_ids_.begin(), layer_ids_.end()).size() != layer_ids_.size()) {
@@ -433,44 +491,41 @@ HiddenStateCapturePublisher::~HiddenStateCapturePublisher() {
     (void)host_buffer_too_small_type_.release();
 }
 
-bool HiddenStateCapturePublisher::payloadBytes(int64_t tokens, int64_t& bytes, int64_t* store_bytes) const {
-    if (tokens <= 0 || layer_count_ <= 0 || hidden_size_ <= 0 || !c10::isFloatingType(model_dtype_)
+bool HiddenStateCapturePublisher::payloadBytes(int64_t tokens, int64_t& bytes, int64_t* store_bytes,
+                                               int64_t samples, PublishMetrics* metrics) const {
+    if (tokens <= 0 || samples <= 0 || samples > tokens || layer_count_ <= 0 || hidden_size_ <= 0
+        || !c10::isFloatingType(model_dtype_) || fp4_layers_ + fp8_layers_ > layer_count_
         || (capture_dtype_ != HiddenStateCaptureDtype::BF16 && capture_dtype_ != HiddenStateCaptureDtype::FP8_E4M3)) {
         return false;
     }
-    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
-    // Two int64 ID tensors per token: retained input IDs and store input IDs.
-    // Per request: int32 length, int64 request-ID tensor and the task's ID ledger.
-    constexpr int64_t ids_per_token           = 2 * sizeof(int64_t);
-    constexpr int64_t metadata_per_request    = sizeof(int32_t) + 2 * sizeof(int64_t);
-    const int64_t     source_element_bytes    = c10::elementSize(model_dtype_);
-    const int64_t     auxiliary_element_bytes = capture_dtype_ == HiddenStateCaptureDtype::BF16 ? 2 : 1;
-    const int64_t     last_hidden_extra       = 2 - auxiliary_element_bytes;
-    if (layer_count_ == limit
-        || layer_count_ + 1 > (limit - last_hidden_extra) / (source_element_bytes + auxiliary_element_bytes)) {
+    // Bound the row size before multiplying by T. The FP4 global scale belongs to
+    // each sample/slot, not each token or each submitted batch.
+    using Wide = __int128_t;
+    constexpr auto limit = std::numeric_limits<int64_t>::max();
+    const Wide h = hidden_size_;
+    const Wide row_width = (Wide(layer_count_) + 1) * h;
+    if (row_width > limit) {
         return false;
     }
-    const int64_t coefficient =
-        (source_element_bytes + auxiliary_element_bytes) * (layer_count_ + 1) + last_hidden_extra;
-    int64_t scale_bytes = 0;
-    if (capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3) {
-        if (layer_count_ > (limit - ids_per_token) / sizeof(float)) {
-            return false;
-        }
-        scale_bytes = layer_count_ * sizeof(float);
-    }
-    const int64_t extra = ids_per_token + scale_bytes;
-    if (hidden_size_ > (limit - extra) / coefficient) {
+    const Wide aux = (2 * Wide(layer_count_ - fp4_layers_ - fp8_layers_) + fp8_layers_) * h + fp4_layers_ * (h / 2);
+    const Wide scales = Wide(fp8_layers_) * sizeof(float) + fp4_layers_ * (h / 16);
+    const Wide wire_row = aux + scales + 2 * h + sizeof(int64_t);
+    const Wide row = wire_row + row_width * c10::elementSize(model_dtype_) + sizeof(int64_t);
+    const Wide globals = Wide(samples) * fp4_layers_ * sizeof(float);
+    const Wide metadata = Wide(samples) * (sizeof(int32_t) + 2 * sizeof(int64_t));
+    if (row > limit || row * tokens + globals + metadata > limit) {
         return false;
     }
-    const int64_t per_token = coefficient * hidden_size_ + extra;
-    if (tokens > (limit - metadata_per_request) / per_token) {
-        return false;
-    }
-    bytes = tokens * per_token + metadata_per_request;
+    bytes = row * tokens + globals + metadata;
     if (store_bytes) {
-        *store_bytes =
-            tokens * ((auxiliary_element_bytes * layer_count_ + 2) * hidden_size_ + sizeof(int64_t) + scale_bytes);
+        *store_bytes = wire_row * tokens + globals;
+    }
+    if (metrics) {
+        metrics->input_ids_bytes = tokens * sizeof(int64_t);
+        metrics->auxiliary_hidden_bytes = tokens * aux;
+        metrics->last_hidden_bytes = h * 2 * tokens;
+        metrics->scale_bytes = tokens * scales + globals;
+        metrics->payload_bytes = tokens * wire_row + globals;
     }
     return true;
 }
@@ -817,8 +872,8 @@ void HiddenStateCapturePublisher::recordCaptureStatus() {
 void HiddenStateCapturePublisher::recordPublish(bool success, const PublishMetrics& metrics) {
     RtpLLMHiddenStateCaptureMetricsCollector collector;
     collector.publish_success_qps       = success;
-    collector.bf16_publish_qps          = success && capture_dtype_ == HiddenStateCaptureDtype::BF16;
-    collector.fp8_publish_qps           = success && capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3;
+    collector.bf16_publish_qps          = success && !mixed_file_ && capture_dtype_ == HiddenStateCaptureDtype::BF16;
+    collector.fp8_publish_qps           = success && !mixed_file_ && capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3;
     collector.has_publish_latency       = true;
     collector.has_quantize_latency      = metrics.has_quantize_latency;
     collector.has_store_put_latency     = metrics.has_store_put_latency;
@@ -999,8 +1054,9 @@ void HiddenStateCapturePublisher::initializeStore(int local_rank) {
                 py::arg("compression") = storage_.compression, py::arg("compression_level") = storage_.compression_level);
         });
         perform(FailureStage::INITIALIZATION, FailureDisposition::HARD_CONTRACT, "invalid file store", [&] {
-            if (!PyCallable_Check(optionalAttribute(store_, "put_batch").ptr())) {
-                throw std::runtime_error("FileCaptureStore.put_batch must be callable");
+            const char* method = mixed_file_ ? "put_mixed_batch" : "put_batch";
+            if (!PyCallable_Check(optionalAttribute(store_, method).ptr())) {
+                throw std::runtime_error(std::string("FileCaptureStore.") + method + " must be callable");
             }
         });
         // Keep put_batch_capacity_ at zero: the file store pipelines the whole batch at its own depth.
@@ -1113,7 +1169,7 @@ void HiddenStateCapturePublisher::initialize(int local_rank) {
                 RTP_LLM_LOG_WARNING("capture timeline setup failed: %s", error.what());
             }
         }
-        if (capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3) {
+        if (!mixed_file_ && capture_dtype_ == HiddenStateCaptureDtype::FP8_E4M3) {
             quantize_fn_ = perform(FailureStage::INITIALIZATION, FailureDisposition::OPERATIONAL,
                                    file_store_dir_.empty() ? "failed to load TorchSpec FP8 quantizer" :
                                                              "failed to load file capture FP8 quantizer",
@@ -1376,7 +1432,7 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                 batch_stage = FailureStage::PREPARE;
             }
 #endif
-            if (!stored_last_hidden.defined()) {
+            if (!mixed_file_ && !stored_last_hidden.defined()) {
                 stored_last_hidden = perform(FailureStage::PREPARE, FailureDisposition::OPERATIONAL,
                                              "failed to prepare last hidden states for storage", [&] {
                     py::gil_scoped_release release;
@@ -1409,13 +1465,22 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                         // the serving Python thread's GIL. Exceptions reacquire
                         // the GIL before perform() inspects them.
                         py::gil_scoped_release release;
-                        stored_auxiliary = stored_auxiliary.contiguous();
+                        if (!mixed_file_) {
+                            stored_auxiliary = stored_auxiliary.contiguous();
+                        }
                         // File writers consume CPU ids directly; device ids stay on their original device
                         // for the store to stage on the worker stream. Mooncake still expects device ids.
                         const auto ids_device = file_store_dir_.empty() ? last_hidden_states.device() : task.input_ids.device();
                         stored_input_ids = task.input_ids.to(torch::TensorOptions().device(ids_device).dtype(torch::kInt64)).contiguous();
                         if (hidden_states_scale.defined()) {
                             hidden_states_scale = hidden_states_scale.contiguous();
+                        }
+                        if (mixed_file_) {
+                            int64_t bytes = 0;
+                            if (!payloadBytes(metrics.token_count, bytes, nullptr, metrics.request_count, &metrics)) {
+                                throw std::runtime_error("mixed file payload exceeds byte quota");
+                            }
+                            return;
                         }
                         metrics.input_ids_bytes        = static_cast<int64_t>(stored_input_ids.nbytes());
                         metrics.auxiliary_hidden_bytes = static_cast<int64_t>(stored_auxiliary.nbytes());
@@ -1487,12 +1552,13 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                     }
                 }
             }
-            py::list capture_layer_ids;
-            for (const auto id : layer_ids_) {
-                capture_layer_ids.append(id);
-            }
             py::dict capture_metadata;
-            capture_metadata["capture_layer_ids"] = capture_layer_ids;
+            std::optional<MixedFileBatch> mixed;
+            if (mixed_file_) {
+                mixed.emplace(storage_, hidden_size_, mixed_file_stage_);
+            } else {
+                capture_metadata["capture_layer_ids"] = layer_ids_;
+            }
 
             const auto request_count    = metrics.request_count;
             const auto batch_sequence   = batch_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1520,9 +1586,13 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                 for (int64_t i = chunk_begin; i < chunk_begin + chunk_count; ++i) {
                     const int64_t length     = task.input_lengths.data_ptr<int32_t>()[i];
                     batch_keys.append(base_keys[i]);
-                    batch_hidden_states.append(stored_auxiliary.narrow(0, token_offset, length));
+                    if (mixed) {
+                        mixed->addLength(length);
+                    } else {
+                        batch_hidden_states.append(stored_auxiliary.narrow(0, token_offset, length));
+                        batch_last_hidden_states.append(stored_last_hidden.narrow(0, token_offset, length));
+                    }
                     batch_input_ids.append(stored_input_ids.narrow(0, token_offset, length));
-                    batch_last_hidden_states.append(stored_last_hidden.narrow(0, token_offset, length));
                     if (hidden_states_scale.defined()) {
                         batch_hidden_states_scale.append(hidden_states_scale.narrow(0, token_offset, length));
                     }
@@ -1560,7 +1630,11 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                 }
                 try {
                     RTP_LLM_PROFILE_SCOPE("hidden_state_capture.put_batch_python");
-                    if (hidden_states_scale.defined()) {
+                    if (mixed) {
+                        // File dispatch always receives one whole fenced batch, including its original strides.
+                        acceptance = store_.attr("put_mixed_batch")(chunk_id, batch_keys, task.packed, batch_input_ids,
+                                                                    mixed->lengths, py::arg("aux_layers") = mixed->aux_layers);
+                    } else if (hidden_states_scale.defined()) {
                         acceptance = store_.attr("put_batch")(py::arg("batch_id")            = chunk_id,
                                                               py::arg("request_ids")         = batch_keys,
                                                               py::arg("hidden_states")       = batch_hidden_states,
@@ -1732,6 +1806,12 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                         if (!item.contains("shapes") || !item.contains("dtypes")
                             || !py::isinstance<py::dict>(item["shapes"]) || !py::isinstance<py::dict>(item["dtypes"])) {
                             return absl::InvalidArgumentError("accepted metadata needs shapes/dtypes dicts for " + item_context());
+                        }
+                        if (mixed) {
+                            if (!item.equal(py::object(mixed->receipts[mixed->lengths[i]]))) {
+                                return absl::InvalidArgumentError("accepted wire metadata mismatch for " + item_context());
+                            }
+                            continue;
                         }
                         const auto shapes = item["shapes"].cast<py::dict>();
                         const auto dtypes = item["dtypes"].cast<py::dict>();
@@ -1929,7 +2009,7 @@ bool HiddenStateCapturePublisher::trySubmit(torch::Tensor        packed_hidden_s
         int64_t source_bytes    = 0;
         // Storage sizes are host metadata: no device wait. A view into an
         // oversized backing allocation must not silently bypass the byte cap.
-        if (!payloadBytes(rows, estimated_bytes, &store_bytes) || !retainedBytes(*task, source_bytes)
+        if (!payloadBytes(rows, estimated_bytes, &store_bytes, task->ids.size()) || !retainedBytes(*task, source_bytes)
             || source_bytes > limits_.max_inflight_bytes - store_bytes) {
             return false;
         }

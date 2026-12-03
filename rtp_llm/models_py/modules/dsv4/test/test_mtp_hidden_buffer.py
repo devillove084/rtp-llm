@@ -59,6 +59,9 @@ class MtpHiddenBufferTest(unittest.TestCase):
             )
 
         self.assertTrue(model.supports_hidden_state_capture)
+        self.assertNotEqual(vars(type(model)).get("hidden_state_capture_aux_stage"), "block_output")
+        hc = torch.arange(2 * 3 * args.dim, dtype=torch.float32).reshape(2, 3, args.dim)
+        torch.testing.assert_close(model._capture_canonical_layer(hc, None), hc.mean(dim=1))
         self.assertEqual(model._capture_context.layer_ids, (1,))
         normalized_hidden = torch.ones((2, args.dim))
         self.assertIs(

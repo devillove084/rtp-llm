@@ -2107,7 +2107,8 @@ void registerCapturePublisher(py::module_& m) {
                          const std::vector<int64_t>& layer_ids,
                          int64_t                    poll_interval_ms,
                          std::optional<std::string> storage_dir, int64_t io_workers, int64_t io_depth,
-                         std::string compression, int64_t compression_level, int64_t hidden_size) {
+                         std::string compression, int64_t compression_level, int64_t hidden_size,
+                         const std::vector<py::dict>& aux_layers, py::object capture_model) {
                  rtp_llm::HiddenStateCaptureLimits limits{samples, bytes, tokens, batches, poll_interval_ms};
                  auto                              dtype = torch::kFloat16;
                  if (model_dtype == "bfloat16")
@@ -2118,7 +2119,13 @@ void registerCapturePublisher(py::module_& m) {
                      dtype = torch::kFloat64;
                  else if (model_dtype != "float16")
                      throw std::invalid_argument("unsupported test model dtype");
-                 return std::make_unique<Publisher>(2,
+                 rtp_llm::HiddenStateCaptureStorageConfig storage{std::move(storage_dir), io_workers, io_depth,
+                                                                  std::move(compression), compression_level};
+                 for (const auto& slot : aux_layers) {
+                     storage.aux_layers.push_back({slot["layer_id"].cast<int64_t>(), slot["dtype"].cast<std::string>()});
+                 }
+                 auto stage = storage.usesMixedFileFormat() ? Publisher::resolveMixedFileStage(capture_model) : "";
+                 return std::make_unique<Publisher>(layer_ids.size(),
                                                     hidden_size,
                                                     fp8 ? rtp_llm::HiddenStateCaptureDtype::FP8_E4M3 :
                                                           rtp_llm::HiddenStateCaptureDtype::BF16,
@@ -2128,9 +2135,7 @@ void registerCapturePublisher(py::module_& m) {
                                                     std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{}),
                                                     limits,
                                                     layer_ids,
-                                                    rtp_llm::HiddenStateCaptureStorageConfig{
-                                                        std::move(storage_dir), io_workers, io_depth,
-                                                        std::move(compression), compression_level});
+                                                    std::move(storage), std::move(stage));
              }),
              py::arg("samples")     = 64,
              py::arg("bytes")       = 1073741824,
@@ -2141,7 +2146,8 @@ void registerCapturePublisher(py::module_& m) {
              py::arg("layer_ids")        = std::vector<int64_t>{0, 1},
              py::arg("poll_interval_ms") = 1000, py::arg("storage_dir") = py::none(),
              py::arg("io_workers") = 2, py::arg("io_depth") = 2,
-             py::arg("compression") = "none", py::arg("compression_level") = 1, py::arg("hidden_size") = 1)
+             py::arg("compression") = "none", py::arg("compression_level") = 1, py::arg("hidden_size") = 1,
+             py::arg("aux_layers") = py::list(), py::arg("capture_model") = py::none())
         .def("metrics", [](Publisher& publisher) {
             return rtp_llm::test::FakeMetricsReporter(Peer::captureMetricsReporter(publisher))
                 .snapshotHiddenStateCaptureMetrics();

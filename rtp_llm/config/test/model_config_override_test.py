@@ -1,5 +1,7 @@
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 from rtp_llm.config.model_config import ModelConfig, apply_layer_num_override
 from rtp_llm.ops import HiddenStateCaptureDtype
@@ -97,6 +99,47 @@ class ModelConfigOverrideTest(unittest.TestCase):
             self.config.hidden_state_capture_dtype,
             HiddenStateCaptureDtype.FP8_E4M3,
         )
+
+    def test_aux_plan_uses_ordered_hook_ids_and_homogeneous_wire_dtype(self):
+        self.config.hidden_size = 16
+        with patch.dict(os.environ, RTP_HIDDEN_STATE_CAPTURE_3FS_DIR="/mnt/3fs/test"):
+            for kinds, legacy_dtype in ((["nvfp4", "bf16", "nvfp4"], HiddenStateCaptureDtype.BF16),
+                                        (["nvfp4"] * 3, HiddenStateCaptureDtype.BF16),
+                                        (["nvfp4", "bf16", "nvfp4", "fp8_e4m3", "nvfp4"], HiddenStateCaptureDtype.BF16),
+                                        (["fp8_e4m3"] * 3, HiddenStateCaptureDtype.FP8_E4M3),
+                                        (["bf16"] * 3, HiddenStateCaptureDtype.BF16)):
+                ids = [6, 2, 4, 0, 3][:len(kinds)]
+                slots = [dict(layer_id=i, dtype=d) for i, d in zip(ids, kinds)]
+                self.config.apply_override_args(json.dumps(dict(hidden_state_capture_aux_layers=slots)))
+                self.assertEqual(self.config.hidden_state_capture_aux_layers, slots)
+                self.assertEqual(self.config.hidden_state_capture_layer_ids, ids)
+                self.assertEqual(self.config.hidden_state_capture_dtype, legacy_dtype)
+            with self.assertRaisesRegex(ValueError, "Mooncake"):
+                self.config.apply_override_args('{"hidden_state_capture_storage_dir":""}')
+            self.config.apply_override_args('{"hidden_state_capture_layer_ids":[]}')
+            self.assertEqual(self.config.hidden_state_capture_aux_layers, [])
+            self.assertEqual(self.config.hidden_state_capture_layer_ids, [])
+
+    def test_invalid_aux_plan_is_atomic(self):
+        self.config.hidden_size = 16
+        self.config.hidden_state_capture_layer_ids = [3]
+        valid = [dict(layer_id=2, dtype="nvfp4")]
+        for slots, options in [([], {}), (None, {}), ([{}], {}), ([dict(layer_id=True, dtype="bf16")], {}),
+                               ([dict(layer_id=8, dtype="bf16")], {}), ([dict(layer_id=0, dtype="fp4")], {}),
+                               (valid * 2, {}),
+                               (valid, dict(hidden_state_capture_storage_dir="")),
+                               (valid, dict(hidden_state_capture_layer_ids=[])),
+                               (valid, dict(hidden_state_capture_dtype="bf16"))]:
+            with self.subTest(slots=slots, options=options), self.assertRaises(ValueError):
+                self.config.apply_override_args(json.dumps({"hidden_state_capture_aux_layers": slots,
+                                                            "hidden_state_capture_storage_dir": "/mnt/3fs", **options}))
+            self.assertEqual(self.config.hidden_state_capture_layer_ids, [3])
+            self.assertEqual(self.config.hidden_state_capture_aux_layers, [])
+            self.assertIsNone(self.config.hidden_state_capture_storage_dir)
+        self.config.hidden_size = 15
+        with self.assertRaisesRegex(ValueError, "divisible by 16"):
+            self.config.apply_override_args(json.dumps(dict(hidden_state_capture_aux_layers=valid,
+                                                           hidden_state_capture_storage_dir="/mnt/3fs")))
 
     def test_empty_layer_list_disables_capture(self) -> None:
         self.config.hidden_state_capture_layer_ids = [1]

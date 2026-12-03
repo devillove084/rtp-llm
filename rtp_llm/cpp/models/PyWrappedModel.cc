@@ -341,10 +341,11 @@ PyWrappedModel::~PyWrappedModel() {
     }
 }
 
-bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& params) {
+bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& params, std::string& mixed_file_stage) {
     // Called once by every corresponding TP wrapper, including locally disabled ranks.
     // The constructor holds the GIL; Python validation must finish before releasing it.
     const auto& layers = params.hidden_state_capture_layer_ids;
+    const auto& storage = params.hidden_state_capture_storage;
     const bool enabled = !layers.empty();
     auto& error = hidden_state_capture_initialization_error_;
     bool capable = false;
@@ -352,6 +353,12 @@ bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& 
         try {
             // hasattr may clear descriptor exceptions, including fatal failures.
             capable = py_model_.attr("supports_hidden_state_capture").cast<bool>();
+            if (capable && storage.usesMixedFileFormat()) {
+                mixed_file_stage = HiddenStateCapturePublisher::resolveMixedFileStage(py_model_);
+                if (mixed_file_stage.empty()) {
+                    error = "mixed file capture requires a verified block_output stage on the concrete model";
+                }
+            }
         } catch (const py::error_already_set& e) {
             // Reuse the capture policy, including typed OOM/device/communication failures.
             // Failure to classify is itself fatal; never continue a collective after it.
@@ -369,6 +376,12 @@ bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& 
         if (error.empty() && !capable) {
             error = "configured Python model does not support hidden-state capture";
         }
+        if (!storage.validAuxPlan(layers, params.hidden_size, params.hidden_state_capture_dtype)) {
+            error = "invalid hidden-state file capture auxiliary layer plan";
+        }
+        if (storage.usesMixedFileFormat() && description_.data_type != DataType::TYPE_BF16) {
+            error = "mixed file capture requires BF16 model hidden states";
+        }
         if (params.hidden_size <= 0) {
             error = "hidden-state capture requires a positive hidden size";
         }
@@ -378,7 +391,7 @@ bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& 
                     + std::to_string(static_cast<int>(params.hidden_state_capture_dtype));
         }
 #if USING_ROCM
-        if (params.hidden_state_capture_dtype == HiddenStateCaptureDtype::FP8_E4M3) {
+        if (storage.usesMixedFileFormat() || params.hidden_state_capture_dtype == HiddenStateCaptureDtype::FP8_E4M3) {
             error = "TorchSpec hidden-state capture does not support FP8 on ROCm because TorchSpec stores "
                     "float8_e4m3fn, while ROCm requires float8_e4m3fnuz";
         }
@@ -408,9 +421,13 @@ bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& 
                 error = "hidden-state capture plan is invalid on another TP rank";
             }
         } else {
+            // Legacy plans keep their startup transcript. A per-slot plan carries a second
+            // root-sized vector in the same broadcast, so mismatched ranks cannot diverge.
+            constexpr int64_t per_slot_dtype = -1;
+            const bool per_slot = enabled && !storage.aux_layers.empty();
             auto local_header = torch::tensor({int64_t(enabled),
                                                static_cast<int64_t>(layers.size()),
-                                               static_cast<int64_t>(params.hidden_state_capture_dtype),
+                                               per_slot ? per_slot_dtype : static_cast<int64_t>(params.hidden_state_capture_dtype),
                                                params.hidden_size,
                                                static_cast<int64_t>(description_.data_type),
                                                int64_t(capable)}, options);
@@ -418,17 +435,27 @@ bool PyWrappedModel::initializeHiddenStateCapturePlan(const GptModelInitParams& 
             execBroadcast({{root_header}, 0, ParallelMode::TP});
             const int64_t root_count = root_header.data_ptr<int64_t>()[1];
             // Only the shared header determines payload shape and collective order.
-            auto root_layers = torch::empty({root_count}, options);
+            const bool root_per_slot = root_header.data_ptr<int64_t>()[2] == per_slot_dtype;
+            auto root_layers = torch::empty({root_count * (root_per_slot ? 2 : 1)}, options);
             if (root_count > 0 && static_cast<int64_t>(layers.size()) == root_count) {
                 std::copy(layers.begin(), layers.end(), root_layers.data_ptr<int64_t>());
+                if (root_per_slot && per_slot) {
+                    for (int64_t i = 0; i < root_count; ++i) {
+                        root_layers.data_ptr<int64_t>()[root_count + i] = storage.aux_layers[i].dtypeId();
+                    }
+                }
             }
             if (root_count > 0) {
                 execBroadcast({{root_layers}, 0, ParallelMode::TP});
             }
+            const auto* ids = root_layers.data_ptr<int64_t>();
             const bool matches = torch::equal(local_header, root_header)
                                  && static_cast<int64_t>(layers.size()) == root_count
-                                 && (root_count == 0
-                                     || std::equal(layers.begin(), layers.end(), root_layers.data_ptr<int64_t>()));
+                                 && (root_count == 0 || std::equal(layers.begin(), layers.end(), ids))
+                                 && (!root_per_slot || std::equal(storage.aux_layers.begin(), storage.aux_layers.end(),
+                                                                  ids + root_count, [](const auto& slot, int64_t dtype) {
+                                                                      return slot.dtypeId() == dtype;
+                                                                  }));
             auto agreement = torch::tensor({int32_t(matches)}, torch::TensorOptions().dtype(torch::kInt32));
             agreement = execAllReduce({agreement, ReduceOp::Min, ParallelMode::TP}).buffer;
             if (agreement.item<int32_t>() == 0) {

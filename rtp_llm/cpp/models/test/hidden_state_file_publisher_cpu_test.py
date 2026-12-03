@@ -18,6 +18,10 @@ from unittest.mock import patch
 import torch
 
 
+class _BlockOutputModel:
+    hidden_state_capture_aux_stage = 'block_output'
+
+
 class FilePublisherCpuTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,8 +61,8 @@ class FilePublisherCpuTest(unittest.TestCase):
         self.packed = torch.tensor([[1, 2, 3], [-4, 5, -6]], dtype=torch.float16)
         self.ids = torch.tensor([29, 31], dtype=torch.int64)
 
-    def publisher(self, fp8=False, samples=1, **storage):
-        publisher = self.native.CapturePublisher(samples=samples, fp8=fp8, layer_ids=[7, 2],
+    def publisher(self, fp8=False, samples=1, layer_ids=(7, 2), **storage):
+        publisher = self.native.CapturePublisher(samples=samples, fp8=fp8, layer_ids=layer_ids,
                                                   poll_interval_ms=60000, **storage)
         self.addCleanup(publisher.close)
         self.assertTrue(publisher.drain(5000))
@@ -165,6 +169,99 @@ class FilePublisherCpuTest(unittest.TestCase):
             torch.testing.assert_close(fields['hidden_states'].view(torch.uint8), codes[rows].view(torch.uint8))
             torch.testing.assert_close(fields['hidden_states_scale'], scales[rows], rtol=0, atol=0)
             torch.testing.assert_close(fields['last_hidden_states'], packed[rows, 2:].bfloat16())
+
+    def test_mixed_wire_dispatch_preserves_source_slices_and_strict_prefix(self):
+        layer_ids = [7, 2, 6, 4, 0]
+        slots = [dict(layer_id=i, dtype=d) for i, d in zip(layer_ids, ('nvfp4', 'bf16', 'nvfp4', 'fp8_e4m3', 'nvfp4'))]
+        plan = [dict(slot, stage='block_output') for slot in slots]
+        packed = torch.arange(576, dtype=torch.bfloat16).reshape(3, 192)[:, ::2]
+        ids = torch.tensor([20, 21, 33])
+        lengths = [1, 2]
+        publisher = self.publisher(samples=2, layer_ids=layer_ids, model_dtype='bfloat16', hidden_size=16, aux_layers=slots,
+                                   capture_model=_BlockOutputModel())
+        store_put = self.files.FileCaptureStore.put_mixed_batch
+        caller = threading.get_ident()
+
+        def check_worker(store, batch_id, keys, source, split_ids, valid, *, aux_layers):
+            self.assertNotEqual(threading.get_ident(), caller)
+            self.assertEqual((source.data_ptr(), source.stride()), (packed.data_ptr(), packed.stride()))
+            self.assertEqual((valid, aux_layers), (lengths, plan))
+            for actual, expected in zip(split_ids, ids.split(lengths)):
+                torch.testing.assert_close(actual, expected)
+            return store_put(store, batch_id, keys, source, split_ids, valid, aux_layers=aux_layers)
+
+        def submit(first):
+            tickets = [publisher.reserve(first + i, n, strict=True).reservation for i, n in enumerate(lengths)]
+            # Wire 119 B/row + three FP32 globals per sample; retained source/ID 200 B/row + 20 B/sample.
+            self.assertEqual(publisher.inflight_bytes, 3 * (119 + 200) + 2 * (12 + 20))
+            self.assertTrue(publisher.submit(packed, ids, torch.tensor(lengths, dtype=torch.int32),
+                                             torch.tensor([first, first + 1]), 3, 'mixed wire'))
+            self.assert_released(publisher)
+            return [ticket.publication() for ticket in tickets]
+
+        with patch.object(self.files.FileCaptureStore, 'put_mixed_batch', check_worker), patch.object(
+                self.files.FileCaptureStore, 'put_batch', side_effect=AssertionError('legacy dispatch')):
+            self.assertEqual(submit(531), [(0, ''), (0, '')])
+            for key, rows in [(531, slice(0, 1)), (532, slice(1, 3))]:
+                sample = self.reader.read(f'rtp_CpuTest_{key}')
+                self.assertEqual(sample['metadata']['aux_layers'], plan)
+                torch.testing.assert_close(sample['tensors']['input_ids'], ids[rows])
+                torch.testing.assert_close(sample['tensors']['last_hidden_states'], packed[rows, -16:])
+            stage = self.files._stage
+
+            def fail_suffix(fields, i, *args):
+                if i == 1:
+                    raise MemoryError('injected staging allocation failure')
+                return stage(fields, i, *args)
+
+            with patch.object(self.files, '_stage', fail_suffix):
+                self.assertEqual(submit(533), [(0, ''), (606, 'file capture publication failed')])
+            self.assertIn('rtp_CpuTest_533', self.reader.keys())
+            self.assertNotIn('rtp_CpuTest_534', self.reader.keys())
+
+    def test_uniform_legacy_wire_does_not_require_a_stage_declaration(self):
+        for request_id, dtype in [(551, 'bf16'), (552, 'fp8_e4m3')]:
+            slots = [dict(layer_id=i, dtype=dtype) for i in (7, 2)]
+            pub = self.publisher(aux_layers=slots, fp8=dtype == 'fp8_e4m3')
+            ticket = pub.reserve(request_id, 2, strict=True).reservation
+            self.assertTrue(self.submit(pub, request_id))
+            self.assert_released(pub)
+            self.assertEqual(ticket.publication(), (0, ''))
+            metadata = self.reader.read(f'rtp_CpuTest_{request_id}')['metadata']
+            self.assertEqual(metadata['capture_layer_ids'], [7, 2])
+            self.assertNotIn('aux_layers', metadata)
+
+    def test_mixed_stage_must_be_declared_on_the_concrete_model(self):
+        class ChangedForward(_BlockOutputModel):
+            pass  # An inherited class attribute is not evidence about this forward.
+
+        class Transformed:
+            hidden_state_capture_aux_stage = 'hc_mean'
+
+        class InstanceOverride:
+            pass
+
+        spoofed = InstanceOverride()
+        spoofed.hidden_state_capture_aux_stage = 'block_output'
+        slots = [dict(layer_id=7, dtype='bf16'), dict(layer_id=2, dtype='fp8_e4m3')]
+        with patch.object(self.files, 'FileCaptureStore') as factory:
+            for model in (None, ChangedForward(), Transformed(), spoofed):
+                with self.subTest(model=type(model).__name__):
+                    pub = self.publisher(aux_layers=slots, model_dtype='bfloat16', capture_model=model)
+                    self.assertFalse(pub.reserve(541, 2, strict=True).ok)
+                    self.assertIn('verified block_output', pub.diagnostic)
+                    self.assertEqual((pub.inflight_samples, pub.inflight_bytes), (0, 0))
+            factory.assert_not_called()
+
+    def test_mixed_receipt_requires_all_wire_fields(self):
+        publisher = self.publisher(model_dtype='bfloat16', hidden_size=16, capture_model=_BlockOutputModel(), aux_layers=[
+            dict(layer_id=7, dtype='nvfp4'), dict(layer_id=2, dtype='nvfp4')])
+        ticket = publisher.reserve(540, 2, strict=True).reservation
+        with patch.object(self.files.FileCaptureStore, 'put_mixed_batch', return_value=[dict(shapes={}, dtypes={})]):
+            self.assertTrue(self.submit(publisher, 540, torch.zeros(2, 48, dtype=torch.bfloat16)))
+            self.assertTrue(publisher.drain(5000))
+        self.assertNotEqual(ticket.publication()[0], 0)
+        self.assertIn('wire metadata mismatch', publisher.diagnostic)
 
     def test_no_reservation_or_backpressure_is_not_publication(self):
         publisher = self.publisher(fp8=True)

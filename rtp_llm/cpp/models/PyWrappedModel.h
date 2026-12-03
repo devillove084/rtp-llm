@@ -136,7 +136,7 @@ private:
     void          initializeCustomOutput();
     torch::Tensor runCustomOutput(const torch::Tensor& rows);
     torch::Tensor tensorHoldHostAndToCuda(const torch::Tensor& tensor);
-    bool          initializeHiddenStateCapturePlan(const GptModelInitParams& params);
+    bool          initializeHiddenStateCapturePlan(const GptModelInitParams& params, std::string& mixed_file_stage);
     bool          shouldCaptureHiddenStates(const GptModelInputs& inputs);
     ErrorInfo     discardHiddenStateCapture(const GptModelInputs& inputs, const std::string& reason);
 
@@ -754,7 +754,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     hidden_state_capture_metrics_reporter_ = params.parallelism_config.tp_rank == 0 ? params.metrics_reporter : nullptr;
     // A failed accuracy-check peer may already be in the WORLD executor-ready reduction.
     // Only the group-wide check mode can bypass TP consensus, not a locally empty plan.
-    if (!params.accuracy_check_mode && initializeHiddenStateCapturePlan(params)) {
+    std::string mixed_file_stage;
+    if (!params.accuracy_check_mode && initializeHiddenStateCapturePlan(params, mixed_file_stage)) {
         if (device_props_.tp_size > 1) {
             // Forward and its collective callbacks may update these persistent frames outside InferenceMode.
             c10::InferenceMode normal_status_buffers(false);
@@ -775,7 +776,8 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                      params.hidden_state_capture_max_pending_batches,
                                      params.hidden_state_capture_poll_interval_ms},
             params.hidden_state_capture_layer_ids,
-            params.hidden_state_capture_storage);
+            params.hidden_state_capture_storage,
+            std::move(mixed_file_stage));
     }
 
     RTP_LLM_LOG_INFO("PyWrappedModel initialized done.");

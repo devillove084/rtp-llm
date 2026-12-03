@@ -221,6 +221,11 @@ std::string ModelConfig::to_string() const {
         }
         oss << hidden_state_capture_layer_ids[i];
     }
+    oss << "]\nhidden_state_capture_aux_layers: [";
+    for (size_t i = 0; i < hidden_state_capture_storage.aux_layers.size(); ++i) {
+        const auto& slot = hidden_state_capture_storage.aux_layers[i];
+        oss << (i ? ", " : "") << slot.layer_id << ":" << slot.dtype;
+    }
     oss << "]\n"
         << "hidden_state_capture_dtype: " << hiddenStateCaptureDtypeToString(hidden_state_capture_dtype) << "\n"
         << "hidden_state_capture_storage_dir: " << hidden_state_capture_storage.storage_dir.value_or("<env>") << "\n"

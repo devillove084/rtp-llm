@@ -80,6 +80,9 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(GptModelBase):
+    # forward captures the decoder return unchanged; final normalization is a separate hook.
+    hidden_state_capture_aux_stage = "block_output"
+
     def __init__(
         self,
         config: ModelConfig,

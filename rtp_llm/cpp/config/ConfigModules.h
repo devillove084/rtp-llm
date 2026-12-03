@@ -19,6 +19,15 @@ enum class HiddenStateCaptureDtype : int32_t {
     FP8_E4M3 = 1,
 };
 
+struct HiddenStateCaptureAuxLayer {
+    int64_t layer_id;
+    std::string dtype;
+
+    int64_t dtypeId() const {
+        return dtype == "bf16" ? 0 : dtype == "fp8_e4m3" ? 1 : dtype == "nvfp4" ? 2 : -1;
+    }
+};
+
 // An unset storage directory inherits the legacy environment; an empty one selects Mooncake.
 struct HiddenStateCaptureStorageConfig {
     const char* resolvedStorageDir() const {
@@ -33,6 +42,33 @@ struct HiddenStateCaptureStorageConfig {
     int64_t io_depth = 2;
     std::string compression = "none";
     int64_t compression_level = 1;
+    std::vector<HiddenStateCaptureAuxLayer> aux_layers = {};
+
+    bool usesMixedFileFormat() const {
+        for (const auto& slot : aux_layers) {
+            if (slot.dtype == "nvfp4" || slot.dtype != aux_layers.front().dtype) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool validAuxPlan(const std::vector<int64_t>& ids, int64_t width, HiddenStateCaptureDtype legacy_dtype) const {
+        if (aux_layers.empty()) {
+            return true;
+        }
+        if (!*resolvedStorageDir() || ids.size() != aux_layers.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto& slot = aux_layers[i];
+            if (slot.layer_id != ids[i] || slot.dtypeId() < 0
+                || (slot.dtype == "nvfp4" && width % 16 != 0)) {
+                return false;
+            }
+        }
+        return usesMixedFileFormat() || aux_layers.front().dtypeId() == static_cast<int64_t>(legacy_dtype);
+    }
 };
 
 /** NCCL communication config (ip + ports). Aligns with Python NcclCommConfig. */

@@ -319,6 +319,13 @@ py_test(
 )
 
 py_test(
+    name = "hidden_state_file_codec_test",
+    srcs = ["hidden_state_file_codec_test.py"],
+    deps = ["//rtp_llm:torch", "//rtp_llm:utils", "//rtp_llm:zstandard"],
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+)
+
+py_test(
     name = "hidden_state_file_store_test",
     srcs = ["hidden_state_file_store_test.py"],
     deps = ["//rtp_llm:torch", "//rtp_llm:utils", "//rtp_llm:zstandard"],

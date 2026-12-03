@@ -221,6 +221,7 @@ class ModelConfig(CppModelConfig):
         "vocab_size",
         "hidden_size",
         "hidden_state_capture_layer_ids",
+        "hidden_state_capture_aux_layers",
         "hidden_state_capture_dtype",
         "hidden_state_capture_storage_dir",
         "hidden_state_capture_io_workers",
@@ -870,6 +871,11 @@ class ModelConfig(CppModelConfig):
              "hidden_state_capture_io_depth": 2, "hidden_state_capture_compression": "zstd",
              "hidden_state_capture_compression_level": 1}
 
+        For file capture, hidden_state_capture_aux_layers replaces both legacy keys;
+        e.g. [{"layer_id": 7, "dtype": "nvfp4"}, {"layer_id": 2, "dtype": "fp8_e4m3"}].
+        Mixed files require a model-declared block_output stage and BF16 hidden states;
+        NVFP4 requires H divisible by 16. The inflight byte limit accounts for retained
+        source and logical output, not peak codec workspace or host staging memory.
         An unset storage directory inherits RTP_HIDDEN_STATE_CAPTURE_3FS_DIR; an
         explicit empty string selects Mooncake even when that variable is set.
         Workers and depth must be positive int64s (default 2 each); compression
@@ -883,9 +889,27 @@ class ModelConfig(CppModelConfig):
         if not model_override_args:
             return
 
-        layer_ids = None
-        if "hidden_state_capture_layer_ids" in model_override_args:
-            layer_ids = model_override_args["hidden_state_capture_layer_ids"]
+        aux_key = "hidden_state_capture_aux_layers"
+        legacy_ids = "hidden_state_capture_layer_ids" in model_override_args
+        legacy = legacy_ids or "hidden_state_capture_dtype" in model_override_args
+        aux_layers = None
+        capture_dtype = None
+        layer_ids = model_override_args.get("hidden_state_capture_layer_ids")
+        if aux_key in model_override_args:
+            if legacy:
+                raise ValueError(f"{aux_key} conflicts with explicit legacy layer_ids or dtype")
+            aux_layers = model_override_args[aux_key]
+            if not isinstance(aux_layers, list) or not aux_layers:
+                raise ValueError(f"{aux_key} must be a nonempty list")
+            if any(not isinstance(slot, dict) or set(slot) != {"layer_id", "dtype"}
+                   or slot["dtype"] not in ("bf16", "fp8_e4m3", "nvfp4") for slot in aux_layers):
+                raise ValueError(f"{aux_key} requires layer_id and dtype (bf16, fp8_e4m3 or nvfp4) per slot")
+            if any(slot["dtype"] == "nvfp4" for slot in aux_layers) and (self.hidden_size <= 0 or self.hidden_size % 16):
+                raise ValueError("nvfp4 requires a positive hidden size divisible by 16")
+            layer_ids = [slot["layer_id"] for slot in aux_layers]
+            capture_dtype = (HiddenStateCaptureDtype.FP8_E4M3 if all(slot["dtype"] == "fp8_e4m3" for slot in aux_layers)
+                             else HiddenStateCaptureDtype.BF16)
+        if legacy_ids or aux_layers is not None:
             if not isinstance(layer_ids, list) or any(
                 isinstance(layer_id, bool) or not isinstance(layer_id, int)
                 for layer_id in layer_ids
@@ -906,7 +930,6 @@ class ModelConfig(CppModelConfig):
                     f"{invalid_layer_ids}; expected 0 <= layer_id < {self.num_layers}"
                 )
 
-        capture_dtype = None
         if "hidden_state_capture_dtype" in model_override_args:
             capture_dtype_name = model_override_args["hidden_state_capture_dtype"]
             capture_dtype_by_name = {
@@ -947,6 +970,10 @@ class ModelConfig(CppModelConfig):
             if not isinstance(value, str) or "\x00" in value:
                 raise ValueError(f"{name} must be a path string without NUL")
             capture_options[name] = value
+        if aux_layers or (not legacy and self.hidden_state_capture_aux_layers):
+            directory = capture_options.get(name, self.hidden_state_capture_storage_dir)
+            if not (os.getenv("RTP_HIDDEN_STATE_CAPTURE_3FS_DIR") if directory is None else directory):
+                raise ValueError(f"{aux_key} requires file storage, not Mooncake")
         name = "hidden_state_capture_compression"
         if name in model_override_args:
             value = model_override_args[name]
@@ -963,6 +990,8 @@ class ModelConfig(CppModelConfig):
         # Apply only after all capture overrides have been validated so an
         # invalid later field cannot leave an earlier field partially updated.
         self.apply_rope_scaling_override(model_override_args)
+        if aux_layers is not None or legacy:
+            self.hidden_state_capture_aux_layers = aux_layers or []
         if layer_ids is not None:
             self.hidden_state_capture_layer_ids = layer_ids
         if capture_dtype is not None:

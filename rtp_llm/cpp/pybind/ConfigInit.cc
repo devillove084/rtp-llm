@@ -2256,6 +2256,21 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("output_vocab_padded_size", &ModelConfig::output_vocab_padded_size)
         .def_readwrite("hidden_size", &ModelConfig::hidden_size)
         .def_readwrite("hidden_state_capture_layer_ids", &ModelConfig::hidden_state_capture_layer_ids)
+        .def_property("hidden_state_capture_aux_layers",
+                      [](const ModelConfig& c) {
+                          py::list slots;
+                          for (const auto& slot : c.hidden_state_capture_storage.aux_layers) {
+                              slots.append(py::dict(py::arg("layer_id") = slot.layer_id, py::arg("dtype") = slot.dtype));
+                          }
+                          return slots;
+                      },
+                      [](ModelConfig& c, const std::vector<py::dict>& slots) {
+                          std::vector<HiddenStateCaptureAuxLayer> plan;
+                          for (const auto& slot : slots) {
+                              plan.push_back({slot["layer_id"].cast<int64_t>(), slot["dtype"].cast<std::string>()});
+                          }
+                          c.hidden_state_capture_storage.aux_layers = std::move(plan);
+                      })
         .def_readwrite("hidden_state_capture_dtype", &ModelConfig::hidden_state_capture_dtype)
         .def_property("hidden_state_capture_storage_dir",
                       [](const ModelConfig& c) { return c.hidden_state_capture_storage.storage_dir; },

@@ -5,7 +5,7 @@ uint32 LE metadata length, capture marker JSON v1, then dense raw
 payloads in _FIELDS order (no padding). Magic v2 keeps the same JSON v1
 header and wraps just the tensor bytes in one checksummed, content-sized
 Zstandard frame. Auxiliary and scale columns retain capture_layer_ids order.
-No pickle, cast or re-quantization.
+Mixed v3 stores ordered per-slot fields; its marker declares raw or zstd.
 
 Visibility is per request, not transactional across a batch. hf3fs FuseOps
 implements write, file fsync and hardLink, rejects rename flags and does not
@@ -17,9 +17,7 @@ power-loss durability. A killed writer can leave an unlisted .pending-* file.
 import argparse
 import json
 import logging
-import math
 import os
-import struct
 import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -31,10 +29,11 @@ from uuid import uuid4
 
 import torch
 
+from rtp_llm.utils import hidden_state_file_codec as wire
 from rtp_llm.utils.hidden_state_capture_trace import mark, span
 from rtp_llm.utils.hidden_state_file_contract import (
     MAX_CAPTURE_METADATA_BYTES,
-    decode_capture_metadata,
+    quantize_aux_hidden_states,
     encode_capture_metadata,
     is_store_key,
 )
@@ -45,12 +44,6 @@ _ZSTD_MAGIC = b"RTPHS\x02"
 # request can still run, but never alongside another staged request.
 _STAGE_BUDGET = 1 << 30
 _DEFAULT_MAX_SAMPLE_BYTES = 1 << 30
-_MAX_ZSTD_WINDOW_LOG = 27
-_HEADER = struct.Struct("<6sI")
-_FIELDS = ("hidden_states", "input_ids", "last_hidden_states", "hidden_states_scale")
-_DTYPES = {str(t).removeprefix("torch."): t for t in (
-    torch.bfloat16, torch.int64, torch.float32, torch.float8_e4m3fn,
-)}
 _SUFFIX = ".capture"
 
 
@@ -109,13 +102,6 @@ class _CaptureRoot:
             os.close(fd)
 
 
-def _bytes(tensor):
-    # numpy need not support BF16/FP8: expose contiguous CPU storage as bytes.
-    # Even contiguous unit-size dimensions may have arbitrary strides.
-    flat = tensor.as_strided((tensor.numel(),), (1,))
-    return memoryview(flat.view(torch.uint8).numpy())
-
-
 def _write_all(file, view):
     while len(view):
         written = file.write(view)
@@ -146,6 +132,15 @@ def _discard(directory, temp):
         logging.getLogger(__name__).warning("Could not remove capture staging file %s", temp, exc_info=True)
 
 
+def _batch_keys(request_ids):
+    keys = list(request_ids)
+    for key in keys:
+        _filename(key)
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("put_batch requires nonempty unique request keys")
+    return keys
+
+
 def _stage(fields, index, key, logical, codec):
     result = {}
     with span("file.stage", [key], logical_bytes=logical, codec=codec):
@@ -170,7 +165,7 @@ class FileCaptureStore(_CaptureRoot):
         self.compression_level = compression_level
         super().__init__(root, local_protocol=local_protocol, io_workers=io_workers, io_depth=io_depth)
 
-    def _prepare(self, directory, key, marker, tensors, logical):
+    def _prepare(self, directory, key, marker, tensors, logical, magic=None):
         """CPU-only pool task. Return ownership of a closed private file, never a key."""
         codec = self.compression
         keys = [key]
@@ -178,7 +173,7 @@ class FileCaptureStore(_CaptureRoot):
         fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "wb") as out:
-                prefix = _HEADER.pack(_MAGIC if codec == "none" else _ZSTD_MAGIC, len(marker)) + marker
+                prefix = wire.HEADER.pack(magic or (_MAGIC if codec == "none" else _ZSTD_MAGIC), len(marker)) + marker
                 _write_all(out, prefix)
                 if codec == "zstd":
                     import zstandard
@@ -186,9 +181,9 @@ class FileCaptureStore(_CaptureRoot):
                     params = zstandard.ZstdCompressionParameters.from_level(
                         self.compression_level, source_size=logical, write_checksum=True, write_content_size=True
                     )
-                    if params.window_log > _MAX_ZSTD_WINDOW_LOG:
+                    if params.window_log > wire.MAX_WINDOW_LOG:
                         params = zstandard.ZstdCompressionParameters.from_level(
-                            self.compression_level, source_size=logical, window_log=_MAX_ZSTD_WINDOW_LOG,
+                            self.compression_level, source_size=logical, window_log=wire.MAX_WINDOW_LOG,
                             write_checksum=True, write_content_size=True,
                         )
                     compressor = zstandard.ZstdCompressor(compression_params=params)
@@ -199,7 +194,7 @@ class FileCaptureStore(_CaptureRoot):
                     with stream as payload:
                         for field, tensor in tensors.items():
                             with span("file.payload_write", keys, field=field, codec=codec, logical_bytes=tensor.nbytes):
-                                _write_all(payload, _bytes(tensor))
+                                _write_all(payload, wire.tensor_bytes(tensor))
                 expected = len(prefix) + (stream.tell() if codec == "zstd" else logical)
                 with span("file.fsync", keys, codec=codec, file_bytes=expected):
                     out.flush()
@@ -227,11 +222,7 @@ class FileCaptureStore(_CaptureRoot):
     def put_batch(self, batch_id, request_ids, hidden_states, input_ids,
                   last_hidden_states, *, capture_metadata, hidden_states_scale=None):
         """Synchronous positional receipts. Multi-request I/O failures report committed_keys."""
-        keys = list(request_ids)
-        for key in keys:
-            _filename(key)
-        if not keys or len(set(keys)) != len(keys):
-            raise ValueError("put_batch requires nonempty unique request keys")
+        keys = _batch_keys(request_ids)
         fields = dict(hidden_states=hidden_states, input_ids=input_ids, last_hidden_states=last_hidden_states)
         if hidden_states_scale is not None:
             fields["hidden_states_scale"] = hidden_states_scale
@@ -246,6 +237,81 @@ class FileCaptureStore(_CaptureRoot):
             receipts.append(receipt)
             sizes.append(sum(v[i].nbytes for v in fields.values()))
 
+        self._publish(batch_id, keys, fields, markers, sizes, self._prepare)
+        return receipts
+
+    def put_mixed_batch(self, batch_id, request_ids, packed, input_ids, lengths, *, aux_layers):
+        """Publish BF16 [sum T,(L+1)H] and per-request int64 [T] in declared slot order.
+
+        The last H columns are the BF16 final. The synchronous caller owns the
+        inputs until return/drain; CUDA inputs must be ready on its current stream.
+        Return ordered wire-field shapes/dtypes (legacy receipts for uniform BF16/FP8).
+        """
+        keys = _batch_keys(request_ids)
+        plan = wire.validate_layers(aux_layers)
+        lengths = list(lengths)
+        if (len(lengths) != len(keys) or len(input_ids) != len(keys)
+                or any(type(t) is not int or t <= 0 for t in lengths)):
+            raise ValueError("expected one positive length and ID tensor per key")
+        if (not isinstance(packed, torch.Tensor) or packed.layout != torch.strided or packed.ndim != 2
+                or packed.dtype != torch.bfloat16 or packed.size(0) != sum(lengths)):
+            raise ValueError("expected packed BF16 [sum(lengths),(L+1)*H]")
+        width, remainder = divmod(packed.size(1), len(plan) + 1)
+        if not width or remainder:
+            raise ValueError("invalid packed auxiliary/final width")
+        for ids, t in zip(input_ids, lengths):
+            if not isinstance(ids, torch.Tensor) or ids.dtype != torch.int64 or ids.shape != (t,):
+                raise ValueError("expected one int64 [T] input_ids tensor per key")
+        fields = dict(packed=packed.split(lengths), input_ids=input_ids)
+        kinds = {s['dtype'] for s in plan}
+        legacy = kinds in ({'bf16'}, {'fp8_e4m3'})
+        codec = 'raw' if self.compression == 'none' else 'zstd'
+        markers, sizes, reservations, receipts = [], [], [], []
+        for t in lengths:
+            if legacy:
+                fp8 = kinds == {'fp8_e4m3'}
+                specs = [('hidden_states', [t, width * len(plan)], torch.float8_e4m3fn if fp8 else torch.bfloat16),
+                         ('input_ids', [t], torch.int64), ('last_hidden_states', [t, width], torch.bfloat16)]
+                if fp8:
+                    specs.append(('hidden_states_scale', [t, len(plan)], torch.float32))
+            else:
+                doc = wire.mixed_metadata(plan, t, width, codec)
+                specs = wire.field_specs(doc)
+            receipt = dict(shapes={k: torch.Size(shape) for k, shape, _ in specs},
+                           dtypes={k: dtype for k, _, dtype in specs})
+            if legacy:
+                marker = encode_capture_metadata({'capture_layer_ids': [s['layer_id'] for s in plan]}, receipt)
+            else:
+                marker = json.dumps(doc, separators=(',', ':'), allow_nan=False).encode('utf8')
+                if len(marker) > MAX_CAPTURE_METADATA_BYTES:
+                    raise ValueError("v3 header exceeds 64 KiB")
+            size = sum(receipt['shapes'][k].numel() * dtype.itemsize for k, _, dtype in specs)
+            markers.append(marker)
+            sizes.append(size)
+            # Reserve both staged BF16 input and the wire tensors before D2H.
+            reservations.append(size + t * (packed.size(1) * 2 + 8))
+            receipts.append(receipt)
+
+        def prepare(directory, key, marker, cpu, logical):
+            source, ids = cpu['packed'], cpu['input_ids']
+            if legacy:
+                final = source[:, -width:].contiguous()
+                aux = source[:, :-width]
+                tensors = dict(hidden_states=aux, input_ids=ids, last_hidden_states=final)
+                if kinds == {'fp8_e4m3'}:
+                    tensors['hidden_states'], tensors['hidden_states_scale'] = quantize_aux_hidden_states(aux, len(plan))
+                else:
+                    tensors['hidden_states'] = aux.contiguous()
+                return self._prepare(directory, key, marker, tensors, logical)
+            tensors = wire.encode_mixed_fields(source, ids, aux_layers=plan)
+            return self._prepare(directory, key, marker, tensors, logical, wire.MAGIC)
+
+        self._publish(batch_id, keys, fields, markers, sizes, prepare, reservations)
+        return receipts
+
+    def _publish(self, batch_id, keys, fields, markers, sizes, prepare, reservations=None):
+        if reservations is None:
+            reservations = sizes
         # C++ has one publisher worker. Keep the same staging bound if other
         # Python callers share this store instead of multiplying pools/budgets.
         with self._put_lock, self._directory() as directory:
@@ -262,7 +328,7 @@ class FileCaptureStore(_CaptureRoot):
                 if error is not None:
                     raise error
                 self._commit(directory, keys[committed], future.result(), sizes[committed])
-                reserved -= sizes[committed]
+                reserved -= reservations[committed]
                 committed += 1
 
             serial = len(keys) == 1 or self.io_depth == 1
@@ -272,15 +338,15 @@ class FileCaptureStore(_CaptureRoot):
                 )) as pool:
                     for i, key in enumerate(keys):
                         # Reserve the slot AND bytes before allocating D2H memory.
-                        while pending and (len(pending) >= self.io_depth or reserved + sizes[i] > _STAGE_BUDGET):
+                        while pending and (len(pending) >= self.io_depth or reserved + reservations[i] > _STAGE_BUDGET):
                             publish_oldest()
                         try:
                             cpu = _stage(fields, i, key, sizes[i], self.compression)
                             if pool is not None:
-                                pending.append(pool.submit(self._prepare, directory, key, markers[i], cpu, sizes[i]))
-                                reserved += sizes[i]
+                                pending.append(pool.submit(prepare, directory, key, markers[i], cpu, sizes[i]))
+                                reserved += reservations[i]
                             else:
-                                self._commit(directory, key, self._prepare(directory, key, markers[i], cpu, sizes[i]), sizes[i])
+                                self._commit(directory, key, prepare(directory, key, markers[i], cpu, sizes[i]), sizes[i])
                                 committed += 1
                             del cpu
                         except BaseException as exc:
@@ -309,59 +375,6 @@ class FileCaptureStore(_CaptureRoot):
                 if len(keys) == 1 or committed == len(keys):
                     raise
                 raise CaptureBatchError(batch_id, keys, committed, cause, others) from cause
-        return receipts
-
-
-def _exact(src, count):
-    data = src.read(count)  # BufferedReader retries short reads.
-    if len(data) != count:
-        raise ValueError("truncated capture file")
-    return data
-
-
-class _FrameInput:
-    """Give read_to_iter a strict single-frame boundary despite its input read-ahead."""
-
-    def __init__(self, src, encoded):
-        self.src = src
-        self.remaining = encoded
-
-    def read(self, size):
-        # read_to_iter stops at a completed frame *or* an empty read. Only the
-        # former is success. Keep the last byte separate so a read containing
-        # the frame end can never hide a trailing byte in decoder read-ahead.
-        if self.remaining == 0:
-            raise ValueError("truncated Zstandard frame")
-        data = _exact(self.src, min(size, max(1, self.remaining - 1)))
-        self.remaining -= len(data)
-        return data
-
-
-def _zstd_blocks(src, logical, encoded):
-    import zstandard
-
-    try:
-        start = src.tell()
-        header = src.read(18)  # Maximum Zstandard frame header size; parsed by the library.
-        params = zstandard.get_frame_parameters(header)
-        if (not header.startswith(zstandard.FRAME_HEADER) or params.content_size != logical or
-                not params.has_checksum or params.dict_id or params.window_size > 1 << _MAX_ZSTD_WINDOW_LOG
-                or logical > encoded * 32768):
-            raise ValueError("invalid Zstandard frame size, checksum flag, dictionary or window")
-        src.seek(start)
-        source = _FrameInput(src, encoded)
-        produced = 0
-        for chunk in zstandard.ZstdDecompressor().read_to_iter(source, write_size=min(logical, 128 << 10)):
-            produced += len(chunk)
-            if produced > logical:
-                raise ValueError("Zstandard payload exceeds tensor byte count")
-            yield memoryview(chunk)
-        if source.remaining or src.read(1):
-            raise ValueError("trailing bytes after Zstandard frame")
-        if produced != logical:
-            raise ValueError("Zstandard payload length differs from tensor byte count")
-    except zstandard.ZstdError as exc:
-        raise ValueError(f"invalid Zstandard capture payload: {exc}") from exc
 
 
 class FileCaptureReader(_CaptureRoot):
@@ -388,22 +401,7 @@ class FileCaptureReader(_CaptureRoot):
         fd = os.open(_filename(key), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
         src = os.fdopen(fd, "rb")
         try:
-            magic, length = _HEADER.unpack(_exact(src, _HEADER.size))
-            if magic not in (_MAGIC, _ZSTD_MAGIC) or not 0 < length <= MAX_CAPTURE_METADATA_BYTES:
-                raise ValueError("invalid capture header")
-            metadata = decode_capture_metadata(_exact(src, length))
-            shapes, dtypes = metadata["tensor_shapes"], metadata["tensor_dtypes"]
-            if set(shapes) - set(_FIELDS):
-                raise ValueError("unsupported capture tensor")
-            logical = sum(math.prod(shape) * _DTYPES[dtypes[k]].itemsize for k, shape in shapes.items())
-            size = os.fstat(fd).st_size
-            encoded = size - src.tell()
-            if logical > self.max_sample_bytes:
-                raise ValueError(f"{key}: {logical} decoded tensor bytes exceed max_sample_bytes="
-                                 f"{self.max_sample_bytes}")
-            if encoded <= 0 or (magic == _MAGIC and encoded != logical):
-                raise ValueError("capture file length does not match tensor metadata")
-            return src, metadata, logical, size, "none" if magic == _MAGIC else "zstd"
+            return src, *wire.read_header(src, os.fstat(fd).st_size, self.max_sample_bytes)
         except BaseException:
             src.close()
             raise
@@ -411,35 +409,7 @@ class FileCaptureReader(_CaptureRoot):
     @staticmethod
     def _decode(key, src, metadata, logical, size, codec):
         with src, span("file.decode_read", [key], logical_bytes=logical, file_bytes=size, codec=codec):
-            blocks = None
-            if codec == "zstd":
-                blocks = _zstd_blocks(src, logical, size - src.tell())
-                block = next(blocks, None)  # Validate frame header before allocating tensors.
-            tensors = {}
-            for field in _FIELDS:
-                if field not in metadata["tensor_shapes"]:
-                    continue
-                tensor = torch.empty(metadata["tensor_shapes"][field], device="cpu",
-                                     dtype=_DTYPES[metadata["tensor_dtypes"][field]])
-                view = _bytes(tensor)
-                while view:
-                    if blocks is None:
-                        n = src.readinto(view)
-                        if not n:
-                            raise ValueError(f"truncated capture tensor: {field}")
-                    else:
-                        if block is None:
-                            raise ValueError(f"truncated compressed capture tensor: {field}")
-                        n = min(len(view), len(block))
-                        view[:n] = block[:n]
-                        block = block[n:]
-                        if not block:
-                            block = next(blocks, None)
-                    view = view[n:]
-                tensors[field] = tensor
-            if blocks is not None and block is not None:
-                raise ValueError("excess decoded capture bytes")
-            return dict(tensors=tensors, metadata=metadata, logical_bytes=logical, file_bytes=size, codec=codec)
+            return wire.read_payload(src, metadata, logical, size, codec)
 
     def read(self, key):
         """Read and verify one sample inline, without an executor."""
