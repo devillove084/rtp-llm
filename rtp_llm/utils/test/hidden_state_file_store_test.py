@@ -124,7 +124,10 @@ class HiddenStateFileStoreTest(unittest.TestCase):
             with self.subTest(key=key):
                 aux, fields = _fixture(layers, fp8)
                 receipts = _put(self.store, [key], layers, fields)
-                self.assertEqual(receipts, [{"shapes": {k: v.shape for k, v in fields.items()},
+                digest = hashlib.sha256((self.root / (key + '.capture')).read_bytes()).hexdigest()
+                _, namespace, request_id = key.split('_')
+                self.assertEqual(receipts, [{"key": key, "namespace": namespace, "request_id": int(request_id), "status": "confirmed", "file_sha256": digest,
+                                             "shapes": {k: v.shape for k, v in fields.items()},
                                              "dtypes": {k: v.dtype for k, v in fields.items()}}])
                 sample = self.reader.read(key)
                 metadata = {"version": 1, "capture_layer_ids": list(layers),
@@ -245,6 +248,17 @@ class HiddenStateFileStoreTest(unittest.TestCase):
                     self.assertEqual(len(task.result(timeout=10)), len(keys))
                 self.assertFalse(overflow.is_set())
 
+    def test_missing_capture_root_marks_every_key_not_attempted(self):
+        layers = _LAYOUTS[0]
+        _, fields = _fixture(layers, False)
+        self.root.rmdir()  # Store initialized successfully, but put cannot open its directory.
+        for keys in (['rtp_root_1'], ['rtp_root_2', 'rtp_root_3']):
+            with self.subTest(keys=keys), patch('os.link') as link, self.assertRaises(FileNotFoundError) as failure:
+                _put(self.store, keys, layers, fields)
+            link.assert_not_called()
+            self.assertEqual(list(failure.exception.file_receipts), [
+                dict(key=k, namespace='root', request_id=int(k.rsplit('_', 1)[1]), status='not_attempted') for k in keys])
+
     def test_put_drains_prepares_without_publishing_failed_suffix(self):
         layers = _LAYOUTS[1]
         _, fields = _fixture(layers, False)
@@ -325,7 +339,8 @@ class HiddenStateFileStoreTest(unittest.TestCase):
                 self.assertEqual(error.__cause__.errno, errno.EEXIST if duplicate else errno.ENOSPC)
                 self.assertEqual(error.failed_key, first)
                 self.assertEqual(error.committed_keys, ())
-                self.assertEqual(error.uncommitted_keys, (first, later))
+                self.assertEqual(error.uncommitted_keys, (later,))
+                self.assertEqual([r['status'] for r in error.file_receipts], ['unknown', 'not_attempted'])
                 self.assertEqual(tuple(error.additional_errors), (fatal,))
                 self.assertEqual(reader.keys(), [first] if duplicate else [])
                 if duplicate:
@@ -464,6 +479,48 @@ class HiddenStateFileStoreTest(unittest.TestCase):
         _put(self.store, ["rtp_crash_1"], _LAYOUTS[0], fields)
         self.assertEqual(self.reader.keys(), ["rtp_crash_1"])
         self.assertEqual(_inventory(self.reader.read("rtp_crash_1")["tensors"]), _inventory(fields))
+
+    def test_lost_link_reply_reconciles_only_this_attempt(self):
+        layers = _LAYOUTS[0]
+        _, fields = _fixture(layers, False)
+        for compression in ('none', 'zstd'):
+            for fault in ('lost_reply', 'foreign_identical', 'corrupt'):
+                with self.subTest(compression=compression, fault=fault), tempfile.TemporaryDirectory() as root:
+                    store = FileCaptureStore(root, local_protocol=True, compression=compression)
+                    keys = [f'rtp_EIO_{i}' for i in range(3)]
+                    reference, = _put(store, ['rtp_ref_0'], layers, fields)
+                    expected = hashlib.sha256((Path(root) / 'rtp_ref_0.capture').read_bytes()).hexdigest()
+                    self.assertEqual(reference['file_sha256'], expected)
+                    link = os.link
+                    def ambiguous(src, dst, **kwargs):
+                        if dst != keys[1] + '.capture':
+                            return link(src, dst, **kwargs)
+                        final = Path(root) / dst
+                        if fault == 'foreign_identical':
+                            shutil.copyfile(Path(root) / src, final)
+                        else:
+                            link(src, dst, **kwargs)
+                            if fault == 'corrupt':
+                                with final.open('r+b') as out:
+                                    out.write(b'X')
+                        raise OSError(errno.EIO, 'lost link reply')
+                    with patch('os.link', side_effect=ambiguous):
+                        if fault == 'lost_reply':
+                            rows = _put(store, keys, layers, fields)
+                            self.assertEqual([r['status'] for r in rows], ['confirmed'] * 3)
+                            self.assertTrue((Path(root) / (keys[-1] + '.capture')).exists())
+                        else:
+                            with self.assertRaises(CaptureBatchError) as caught:
+                                _put(store, keys, layers, fields)
+                            rows = caught.exception.file_receipts
+                            self.assertEqual([r['status'] for r in rows], ['confirmed', 'unknown', 'not_attempted'])
+                            self.assertNotIn('file_sha256', rows[-1])
+                            self.assertFalse((Path(root) / (keys[-1] + '.capture')).exists())
+                        self.assertEqual([r['key'] for r in rows], keys)
+                        self.assertEqual([r['file_sha256'] for r in rows[:2]], [expected] * 2)
+                    if fault != 'lost_reply':
+                        self.assertEqual(_put(store, keys[2:], layers, fields)[0]['status'], 'confirmed')
+                    self.assertFalse(list(Path(root).glob('.pending-*')))
 
     def test_duplicate_never_overwrites_first_publication(self):
         layers = _LAYOUTS[1]

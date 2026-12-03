@@ -68,11 +68,8 @@ _FATAL_CAPTURE_MARKERS = (
 )
 
 
-def _recoverable_capture_message(error: BaseException, *, capture_only: bool = False) -> str | None:
-    allocation = capture_only and isinstance(error, _CAPTURE_ALLOCATION_TYPES)
-    if allocation and (error.__cause__ is not None or error.__context__ is not None):
-        return None  # An allocation while handling another failure cannot exonerate the device.
-    if not isinstance(error, Exception) or (not allocation and isinstance(error, _FATAL_CAPTURE_TYPES)):
+def _capture_error_message(error: Exception, *, allocation: bool) -> str | None:
+    if not allocation and isinstance(error, _FATAL_CAPTURE_TYPES):
         return None
     try:
         message = str(error)
@@ -83,6 +80,40 @@ def _recoverable_capture_message(error: BaseException, *, capture_only: bool = F
     if not allocation and any(marker in lowered for marker in _ALLOCATION_MARKERS):
         return None
     return None if any(marker in lowered for marker in _FATAL_CAPTURE_MARKERS) else message
+
+
+def _recoverable_capture_message(error: BaseException, *, capture_only: bool = False) -> str | None:
+    pending = [error]
+    seen = set()
+    outer_message = None
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if not isinstance(current, Exception):
+            return None
+        cause, context = current.__cause__, current.__context__
+        additional = getattr(current, "additional_errors", None)
+        if additional is not None and not isinstance(additional, tuple):
+            return None
+        # Only an isolated allocation in capture-private work may degrade.
+        allocation = (
+            capture_only and current is error and isinstance(current, _CAPTURE_ALLOCATION_TYPES)
+            and cause is None and context is None and not additional
+        )
+        message = _capture_error_message(current, allocation=allocation)
+        if message is None:
+            return None
+        if current is error:
+            outer_message = message
+        if cause is not None:
+            pending.append(cause)
+        if context is not None:
+            pending.append(context)
+        if additional:
+            pending.extend(additional)
+    return outer_message
 
 
 def is_fatal_capture_error(error: BaseException) -> bool:

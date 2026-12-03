@@ -193,15 +193,16 @@ class FtRuntimeException(Exception):
         admission_reject_reason: AdmissionRejectReason = (
             AdmissionRejectReason.UNSPECIFIED
         ),
+        file_capture_receipt: dict | None = None,
     ):
         self.exception_type = exception_type
         self.message = message
+        self.file_capture_receipt = file_capture_receipt
         self.admission_reject_reason = AdmissionRejectReason(admission_reject_reason)
         super().__init__(self.message)
 
     def __reduce__(self):
-        return self.__class__, (
-            self.exception_type,
-            self.message,
-            self.admission_reject_reason,
-        )
+        args = (self.exception_type, self.message, self.admission_reject_reason)
+        if self.file_capture_receipt is not None:
+            args += (self.file_capture_receipt,)
+        return self.__class__, args

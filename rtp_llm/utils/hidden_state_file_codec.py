@@ -265,10 +265,17 @@ def tensor_bytes(tensor):
 
 
 def _exact(src, count):
-    data = src.read(count)  # BufferedReader retries short reads.
-    if len(data) != count:
-        raise ValueError("truncated capture file")
-    return data
+    data = src.read(count)
+    if len(data) == count:
+        return data
+    result = bytearray()
+    while len(result) < count:
+        if not data:
+            raise ValueError("truncated capture file")
+        result.extend(data)
+        if len(result) < count:
+            data = src.read(count - len(result))
+    return bytes(result)
 
 
 class _FrameInput:
@@ -294,7 +301,7 @@ def _zstd_blocks(src, logical, encoded):
 
     try:
         start = src.tell()
-        header = src.read(18)  # Maximum Zstandard frame header size; parsed by the library.
+        header = _exact(src, min(encoded, 18))  # Maximum Zstandard frame header size; parsed by the library.
         params = zstandard.get_frame_parameters(header)
         if (not header.startswith(zstandard.FRAME_HEADER) or params.content_size != logical or
                 not params.has_checksum or params.dict_id or params.window_size > 1 << MAX_WINDOW_LOG

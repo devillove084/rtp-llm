@@ -69,6 +69,21 @@ class MixedCaptureTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     codec.read_capture(io.BytesIO(raw), **kwargs)
 
+    def test_short_reads_and_eof(self):
+        class ShortReader(io.BytesIO):
+            def read(self, size):
+                return super().read(min(size, 2))
+
+        for i, compression in enumerate(('none', 'zstd')):
+            with self.subTest(compression=compression):
+                self.key = f'rtp_short_{i}'
+                path, _ = self.write(compression)
+                sample = wire.read_capture(ShortReader(path.read_bytes()))
+                self.assertTrue(torch.equal(sample['tensors']['hidden_states'], self.packed[:, :-16]))
+        for truncated in (b'', b'RTPHS', wire.HEADER.pack(wire.MAGIC, 10) + b'abc'):
+            with self.subTest(truncated=truncated), self.assertRaisesRegex(ValueError, 'truncated capture file'):
+                wire.read_capture(ShortReader(truncated))
+
     def test_scale_ownership_batch_boundaries_and_strides(self):
         kinds = ['nvfp4', 'bf16', 'nvfp4', 'fp8_e4m3', 'nvfp4']
         for index, compression in enumerate(('none', 'zstd')):

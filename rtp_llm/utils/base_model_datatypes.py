@@ -245,6 +245,7 @@ class GenerateOutputs:
     frontend_speculative_proposed_draft_tokens: Optional[int] = field(
         default=None, repr=False, compare=False
     )
+    file_capture_receipt: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)

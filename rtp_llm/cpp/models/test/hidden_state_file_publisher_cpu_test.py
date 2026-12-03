@@ -398,13 +398,21 @@ class FilePublisherCpuTest(unittest.TestCase):
         first, second = self.submit_pair(publisher, 711, strict=True)
         self.assert_released(publisher)
         self.assertEqual(first.publication(), (0, ''))
-        self.assertEqual(second.publication(), (606, 'file capture publication failed'))
+        self.assertEqual(second.publication(), (606, 'file capture publication unknown'))
         self.assertIn("committed_keys=('rtp_CpuTest_711',)", publisher.diagnostic)
-        self.assertIn('first uncommitted key=rtp_CpuTest_712', publisher.diagnostic)
+        self.assertIn('first unconfirmed key=rtp_CpuTest_712', publisher.diagnostic)
         self.assertIn('duplicate', publisher.diagnostic)
         for request_id, sign in ((711, -1), (712, 1)):
             actual = self.reader.read(f'rtp_CpuTest_{request_id}')['tensors']['hidden_states']
             torch.testing.assert_close(actual, sign * self.packed[:, :2].bfloat16())
+
+    def test_root_open_failure_reports_all_not_attempted(self):
+        publisher = self.publisher(samples=2)
+        self.root.rmdir()
+        tickets = self.submit_pair(publisher, 719, strict=True)
+        self.assert_released(publisher)
+        for ticket in tickets:
+            self.assertEqual(ticket.publication(), (606, 'file capture publication not attempted'))
 
     def test_mixed_batch_preserves_typed_fatal_cause(self):
         publisher = self.publisher(samples=2)
@@ -412,10 +420,10 @@ class FilePublisherCpuTest(unittest.TestCase):
             receipts = self.submit_pair(publisher, 721, strict=True)
             self.assertTrue(publisher.drain(5000))
         self.assertTrue(publisher.fatal, publisher.diagnostic)
-        self.assertIn('first uncommitted key=rtp_CpuTest_721', publisher.diagnostic)
+        self.assertIn('first unconfirmed key=rtp_CpuTest_721', publisher.diagnostic)
         self.assertFalse(publisher.reserve(723, 2).ok)
-        for receipt in receipts:
-            self.assertEqual(receipt.publication(), (606, 'file capture publisher failed before confirming publication'))
+        self.assertEqual(receipts[0].publication(), (606, 'file capture publication failed'))
+        self.assertEqual(receipts[1].publication(), (606, 'file capture publication not attempted'))
 
     def test_hardlinked_prefix_succeeds_even_when_later_key_is_fatal(self):
         publisher = self.publisher(samples=2)
@@ -431,7 +439,7 @@ class FilePublisherCpuTest(unittest.TestCase):
             self.assertTrue(publisher.drain(5000))
         self.assertTrue(publisher.fatal, publisher.diagnostic)
         self.assertEqual(first.publication(), (0, ''))
-        self.assertEqual(second.publication(), (606, 'file capture publisher failed before confirming publication'))
+        self.assertEqual(second.publication(), (606, 'file capture publication failed'))
         self.assertEqual(self.reader.keys(), ['rtp_CpuTest_741'])
         torch.testing.assert_close(self.reader.read('rtp_CpuTest_741')['tensors']['input_ids'], self.ids)
         self.assertEqual(publisher.inflight_samples, 2)  # fatal quota remains quarantined
@@ -456,8 +464,8 @@ class FilePublisherCpuTest(unittest.TestCase):
         self.assertTrue(publisher.fatal, publisher.diagnostic)
         self.assertIn('joined fault', publisher.diagnostic)
         self.assertEqual(receipts[0].publication(), (0, ''))
-        for item in receipts[1:]:
-            self.assertEqual(item.publication(), (606, 'file capture publisher failed before confirming publication'))
+        self.assertEqual(receipts[1].publication(), (606, 'file capture publication unknown'))
+        self.assertEqual(receipts[2].publication(), (606, 'file capture publication not attempted'))
         self.assertFalse(publisher.reserve(754, 2, strict=True).ok)
         self.assertEqual(sorted(self.reader.keys()), ['rtp_CpuTest_751', 'rtp_CpuTest_752'])
         for request_id, sign in ((751, -1), (752, 1)):
@@ -485,9 +493,11 @@ class FilePublisherCpuTest(unittest.TestCase):
     def test_device_fatal_is_not_a_recoverable_file_error(self):
         publisher = self.publisher()
         with patch.object(self.files.FileCaptureStore, 'put_batch', side_effect=RuntimeError('CUDA error: illegal address')):
-            self.publish(publisher, 801)
+            ticket = publisher.reserve(801, 2, strict=True).reservation
+            self.assertTrue(self.submit(publisher, 801))
             self.assertTrue(publisher.drain(5000))
         self.assertTrue(publisher.fatal)
+        self.assertEqual(ticket.publication(), (606, 'file capture publisher failed before confirming publication'))
         self.assertFalse(publisher.reserve(802, 2).ok)
         self.assertEqual(publisher.inflight_samples, 1)
         self.assertEqual(self.reader.keys(), [])

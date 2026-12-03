@@ -1072,9 +1072,18 @@ def multimodal_cache_keys(input_py: GenerateInput) -> list[str]:
     return keys
 
 
+def _file_receipt(envelope):
+    if not hasattr(envelope, "file_capture_receipt") or not envelope.HasField("file_capture_receipt"):
+        return None
+    receipt = envelope.file_capture_receipt
+    return dict(namespace=receipt.namespace, request_id=receipt.request_id,
+                status=receipt.status, file_sha256=receipt.file_sha256)
+
+
 def _trans_frontend_metric_envelope(outputs_pb: GenerateOutputsPB) -> GenerateOutputs:
     """Decode wrapper-level private metrics even when the payload is empty."""
     return GenerateOutputs(
+        file_capture_receipt=_file_receipt(outputs_pb),
         frontend_metric_only=bool(outputs_pb.frontend_metric_only),
         frontend_sp_tpot_samples=[
             (int(sample.sequence_id), float(sample.tpot_us))
@@ -1637,7 +1646,7 @@ class ModelRpcClient(object):
         return message
 
     @staticmethod
-    def _raise_backend_error(code: int, message: str) -> None:
+    def _raise_backend_error(code: int, message: str, file_capture_receipt=None) -> None:
         if code in (
             ErrorCodePB.GET_PART_NODE_STATUS_FAILED,
             ErrorCodePB.GET_ALL_NODE_STATUS_FAILED,
@@ -1658,7 +1667,7 @@ class ModelRpcClient(object):
             code, error_type.value, error_type.name, message,
         )
         raise FtRuntimeException(
-            error_type, ModelRpcClient._client_backend_message(error_type, message)
+            error_type, ModelRpcClient._client_backend_message(error_type, message), file_capture_receipt=file_capture_receipt
         )
 
     @staticmethod
@@ -1681,7 +1690,7 @@ class ModelRpcClient(object):
             request_desc, error.error_code, code, error.error_message,
         )
         message = error.error_message or _rpc_error_code_name(error.error_code)
-        ModelRpcClient._raise_backend_error(code, f"{request_desc}: {message}")
+        ModelRpcClient._raise_backend_error(code, f"{request_desc}: {message}", _file_receipt(error))
 
     def _handle_grpc_error(self, e: grpc.RpcError, request_desc: str, target_address: str = "") -> None:
         # request_desc reaches the client; keep backend addresses in the log-only argument.
@@ -1700,7 +1709,7 @@ class ModelRpcClient(object):
                 details.error_message or e.details(),
             )
             self._raise_backend_error(
-                details.error_code, f"{request_desc}: {details.error_message or e.details()}"
+                details.error_code, f"{request_desc}: {details.error_message or e.details()}", _file_receipt(details)
             )
         logging.error("%s RPC to [%s] failed: %s %s", request_desc, target_address, e.code(), e.details())
         if e.code() == StatusCode.UNAVAILABLE:
@@ -2046,7 +2055,7 @@ class ModelRpcClient(object):
         """Return results in input order; by default any failure raises.
 
         allow_partial preserves all item errors. preserve_capture_backpressure
-        preserves only a strict zero-token capture's pre-admission rejection.
+        preserves capture backpressure and per-item strict file receipts.
         Neither mode returns partial results on transport or conversion failure.
         """
         if allow_partial and preserve_capture_backpressure:
@@ -2222,13 +2231,15 @@ class ModelRpcClient(object):
                             "batch item %d request=%s wire_code=%d frontend_error_code=%d: %s",
                             i, inputs[i].request_id, error.error_code, exception_type.value, error_message,
                         )
+                        receipt = _file_receipt(error)
                         item_error = FtRuntimeException(
                             exception_type,
                             f"batch item {i} failed: {self._client_backend_message(exception_type, error_message)}",
+                            file_capture_receipt=receipt,
                         )
                         if allow_partial or (
                             preserve_capture_backpressure
-                            and error.error_code == ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE
+                            and (receipt is not None or error.error_code == ErrorCodePB.HIDDEN_STATE_CAPTURE_BACKPRESSURE)
                         ):
                             results.append(item_error)
                             continue

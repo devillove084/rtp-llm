@@ -1135,6 +1135,22 @@ class ModelRpcClientTest(TestCase):
                     [inp.generate_config.model_dump() for inp in inputs], before
                 )
 
+    def test_file_capture_receipts_survive_an_item_error(self):
+        inputs = self._make_capture_batch_inputs(3)
+        response = self._make_capture_batch_response((None, ErrorCodePB.EXECUTION_EXCEPTION, None), 'publication unknown')
+        expected = []
+        for i, result in enumerate(response.results):
+            row = dict(namespace='CpuTest', request_id=i+1, status='unknown' if i == 1 else 'confirmed',
+                       file_sha256=str(i)*64)
+            receipt = (result.error_info if i == 1 else result.final_output).file_capture_receipt
+            for key, value in row.items():
+                setattr(receipt, key, value)
+            expected.append(row)
+        client = self._make_batch_client(batch_call=AsyncMock(return_value=response))
+        results = asyncio.run(client.batch_generate(inputs, preserve_capture_backpressure=True))
+        self.assertEqual([item.file_capture_receipt for item in results], expected)
+        self.assertEqual(results[1].exception_type, ExceptionType.EXECUTION_EXCEPTION)
+
     def test_batch_capture_backpressure_raises_in_atomic_mode(self):
         for method, kwargs in (
             ("batch_generate", {}),
@@ -5123,6 +5139,18 @@ class FirstCauseRpcErrorTest(TestCase):
                 caught.exception.exception_type, ExceptionType.CANCELLED_ERROR
             )
             self.assertEqual(caught.exception.exception_type.value, 499)
+
+    def test_missing_business_output_error_preserves_confirmed_publication(self):
+        client = ModelRpcClient.__new__(ModelRpcClient)
+        receipt = dict(namespace="RpcTest", request_id=42, status="confirmed", file_sha256="b" * 64)
+        details = ErrorDetailsPB(error_code=ExceptionType.EXECUTION_EXCEPTION.value,
+                                 error_message="strict file capture finished without business output",
+                                 file_capture_receipt=receipt)
+        with self.assertRaises(FtRuntimeException) as caught:
+            client._handle_grpc_error(self.rpc_error((("grpc-status-details-bin", details.SerializeToString()),),
+                                                      grpc.StatusCode.INTERNAL), "request=42")
+        self.assertEqual(caught.exception.exception_type, ExceptionType.EXECUTION_EXCEPTION)
+        self.assertEqual(caught.exception.file_capture_receipt, receipt)
 
     def test_structured_cancellation_keeps_backend_code(self):
         client = ModelRpcClient.__new__(ModelRpcClient)

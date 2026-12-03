@@ -346,7 +346,7 @@ struct HiddenStateCapturePublisher::PublishTask {
     bool                          succeeded{false};
     bool                          dropped{false};
     bool                          has_receipts{false};
-    size_t                        committed_prefix{0};
+    std::vector<std::optional<FileCaptureResult>> file_results;
     bool                          cleanup_started{false};
     std::chrono::steady_clock::time_point completion_retry_after{};
     int64_t                       quota_bytes{0};
@@ -1628,6 +1628,30 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                 if (put_batch_capacity_ != 0) {
                     batch_stage.reset();
                 }
+                // Once inside the store, a missing or malformed receipt proves nothing.
+                if (task.has_receipts) { task.file_results.resize(request_count); }
+                const auto read_file_result = [&](int64_t i, py::handle value, bool only_confirmed) {
+                    if (!py::isinstance<py::dict>(value)) { return false; }
+                    auto item = py::reinterpret_borrow<py::dict>(value);
+                    if (!item.contains("key") || !PyUnicode_CheckExact(item["key"].ptr())
+                        || !py::object(item["key"]).equal(py::object(batch_keys[i]))
+                        || !item.contains("status") || !PyUnicode_CheckExact(item["status"].ptr())) { return false; }
+                    const auto status = py::cast<std::string>(item["status"]);
+                    FileCaptureResult result;
+                    if (status == "confirmed" || status == "unknown") {
+                        if (!item.contains("file_sha256") || !PyUnicode_CheckExact(item["file_sha256"].ptr())) { return false; }
+                        result.file_sha256 = py::cast<std::string>(item["file_sha256"]);
+                        if (result.file_sha256.size() != 64 || result.file_sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                            return false;
+                        }
+                        result.code = status == "confirmed" ? FileCaptureResult::PUBLISHED : FileCaptureResult::UNKNOWN;
+                    } else if (status == "not_attempted" || status == "failed") {
+                        result.code = status == "failed" ? FileCaptureResult::FAILED : FileCaptureResult::NOT_ATTEMPTED;
+                    } else { return false; }
+                    if (only_confirmed && result.code != FileCaptureResult::PUBLISHED) { return false; }
+                    task.file_results[chunk_begin + i] = std::move(result);
+                    return true;
+                };
                 try {
                     RTP_LLM_PROFILE_SCOPE("hidden_state_capture.put_batch_python");
                     if (mixed) {
@@ -1674,22 +1698,21 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                     // Classify the original exception, not the wrapper (typed device errors can
                     // have an innocuous message). Never attribute the failed key to the prefix.
                     auto detail = e.value();
+                    if (task.has_receipts) {
+                        auto results = optionalAttribute(detail, "file_receipts");
+                        if (py::isinstance<py::tuple>(results) && py::len(results) == chunk_count) {
+                            for (int64_t i = 0; i < chunk_count; ++i) {
+                                read_file_result(i, results[py::int_(i)], false);
+                            }
+                        }
+                    }
                     std::string batch_detail;
                     std::string failed_key;
                     if (!file_store_dir_.empty() && chunk_count > 1
                         && py::isinstance(detail, py::module_::import("rtp_llm.utils.hidden_state_file_store").attr("CaptureBatchError"))) {
                         failed_key = detail.attr("failed_key").cast<std::string>();
-                        if (task.has_receipts) {
-                            const auto keys = detail.attr("committed_keys").cast<py::tuple>();
-                            size_t n = keys.size();
-                            if (n < chunk_count && failed_key == batch_keys[n].cast<std::string>()) {
-                                size_t i = 0;
-                                while (i < n && py::object(keys[i]).equal(py::object(batch_keys[i]))) { ++i; }
-                                if (i == n) { task.committed_prefix = chunk_begin + n; }
-                            }
-                        }
                         batch_detail = "committed_keys=" + py::repr(detail.attr("committed_keys")).cast<std::string>()
-                                       + "; first uncommitted key=" + failed_key + "; ";
+                                       + "; first unconfirmed key=" + failed_key + "; ";
                         auto cause = py::reinterpret_steal<py::object>(PyException_GetCause(detail.ptr()));
                         if (cause) {
                             detail = std::move(cause);
@@ -1808,23 +1831,27 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                             return absl::InvalidArgumentError("accepted metadata needs shapes/dtypes dicts for " + item_context());
                         }
                         if (mixed) {
-                            if (!item.equal(py::object(mixed->receipts[mixed->lengths[i]]))) {
+                            const auto expected = mixed->receipts[mixed->lengths[i]].cast<py::dict>();
+                            if (!item["shapes"].equal(expected["shapes"]) || !item["dtypes"].equal(expected["dtypes"])) {
                                 return absl::InvalidArgumentError("accepted wire metadata mismatch for " + item_context());
                             }
-                            continue;
+                        } else {
+                            const auto shapes = item["shapes"].cast<py::dict>();
+                            const auto dtypes = item["dtypes"].cast<py::dict>();
+                            for (const auto& [name, tensors] : fields) {
+                                if (!tensors) {
+                                    continue;
+                                }
+                                const py::object tensor = (*tensors)[i];
+                                if (!shapes.contains(name) || !dtypes.contains(name)
+                                    || !py::object(shapes[name]).equal(py::object(tensor.attr("shape")))
+                                    || !py::object(dtypes[name]).equal(py::object(tensor.attr("dtype")))) {
+                                    return absl::InvalidArgumentError("accepted metadata mismatch for " + item_context() + ", " + name);
+                                }
+                            }
                         }
-                        const auto shapes = item["shapes"].cast<py::dict>();
-                        const auto dtypes = item["dtypes"].cast<py::dict>();
-                        for (const auto& [name, tensors] : fields) {
-                            if (!tensors) {
-                                continue;
-                            }
-                            const py::object tensor = (*tensors)[i];
-                            if (!shapes.contains(name) || !dtypes.contains(name)
-                                || !py::object(shapes[name]).equal(py::object(tensor.attr("shape")))
-                                || !py::object(dtypes[name]).equal(py::object(tensor.attr("dtype")))) {
-                                return absl::InvalidArgumentError("accepted metadata mismatch for " + item_context() + ", " + name);
-                            }
+                        if (task.has_receipts && !read_file_result(i, item, true)) {
+                            return absl::InvalidArgumentError("invalid file publication receipt for " + item_context());
                         }
                     }
                     return absl::OkStatus();
@@ -1834,13 +1861,8 @@ void HiddenStateCapturePublisher::publishOnWorker(PublishTask& task) {
                                    /*message_classified=*/true);
                     return;
                 }
-                if (task.has_receipts) {
-                    // File put_batch returns only after linking these exact keys. This fact survives
-                    // a later fatal device fence; quota/unsafe buffers still follow normal quarantine.
-                    task.committed_prefix = chunk_begin + chunk_count;
-                    if (fatal_failed_.load(std::memory_order_acquire)) {
-                        return;
-                    }
+                if (task.has_receipts && fatal_failed_.load(std::memory_order_acquire)) {
+                    return;
                 }
                 metrics.store_put_latency_us += autil::TimeUtility::currentTimeInMicroSeconds() - store_put_start_us;
                 store_put_latency_completed  = true;
@@ -2336,13 +2358,18 @@ void HiddenStateCapturePublisher::settleFileReceiptsLocked(PublishTask& task, bo
         if (!receipt) {
             continue;
         }
-        if (task.succeeded || i < task.committed_prefix) {
-            receipt->set_value(FileCaptureResult::PUBLISHED);
+        // Fatal is owner health, not evidence about a particular link.
+        FileCaptureResult result = task.dropped ? FileCaptureResult::QUEUE_FULL : FileCaptureResult::FAILED;
+        if (!task.file_results.empty() && task.file_results[i]) {
+            result = std::move(*task.file_results[i]);
         } else if (fatal) {
-            receipt->set_value(FileCaptureResult::OWNER_FAILED);
-        } else {
-            receipt->set_value(task.dropped ? FileCaptureResult::QUEUE_FULL : FileCaptureResult::FAILED);
+            result.code = FileCaptureResult::OWNER_FAILED;
+        } else if (!task.file_results.empty()) {
+            result.code = FileCaptureResult::UNKNOWN;
         }
+        result.key_namespace = store_key_namespace_;
+        result.request_id = task.ids[i];
+        receipt->set_value(std::move(result));
     }
 }
 

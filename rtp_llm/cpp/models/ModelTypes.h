@@ -223,10 +223,19 @@ struct HiddenStateCaptureFatalState {
 
 // This is the entire worker -> RPC contract. Diagnostics (including Python exceptions,
 // storage paths and other requests' keys) must never be carried by a receipt.
-enum class FileCaptureResult { PUBLISHED, FAILED, OWNER_FAILED, QUEUE_FULL, REJECTED, CANCELLED, STOPPED };
+struct FileCaptureResult {
+    enum Code { PUBLISHED, UNKNOWN, NOT_ATTEMPTED, FAILED, OWNER_FAILED, QUEUE_FULL, REJECTED, CANCELLED, STOPPED };
+    FileCaptureResult(Code code = UNKNOWN): code(code) {}
+    Code code;
+    std::string key_namespace;
+    int64_t request_id{-1};
+    std::string file_sha256;
+};
 
-inline ErrorInfo fileCaptureStatus(FileCaptureResult result) {
-    switch (result) {
+inline ErrorInfo fileCaptureStatus(const FileCaptureResult& result) {
+    switch (result.code) {
+        case FileCaptureResult::UNKNOWN: return {ErrorCode::EXECUTION_EXCEPTION, "file capture publication unknown"};
+        case FileCaptureResult::NOT_ATTEMPTED: return {ErrorCode::EXECUTION_EXCEPTION, "file capture publication not attempted"};
         case FileCaptureResult::PUBLISHED: return ErrorInfo::OkStatus();
         case FileCaptureResult::FAILED: return {ErrorCode::EXECUTION_EXCEPTION, "file capture publication failed"};
         case FileCaptureResult::QUEUE_FULL: return {ErrorCode::HIDDEN_STATE_CAPTURE_BACKPRESSURE, "file capture queue full"};

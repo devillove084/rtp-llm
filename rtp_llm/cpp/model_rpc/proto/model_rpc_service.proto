@@ -395,6 +395,15 @@ message FlattenOutputPB {
     repeated int32 logprobs_counts = 15;
 }
 
+// A fresh (namespace, request_id) identifies one producer attempt. The digest
+// covers the whole encoded file, not the decoded tensor payload.
+message FileCaptureReceiptPB {
+    string namespace = 1;
+    int64 request_id = 2;
+    string status = 3;
+    string file_sha256 = 4;
+}
+
 message GenerateOutputsPB {
     int64 request_id = 1;
     FlattenOutputPB flatten_output = 2;
@@ -420,6 +429,7 @@ message GenerateOutputsPB {
     google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
     google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
     repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
+    FileCaptureReceiptPB file_capture_receipt = 24;
 }
 
 message FrontendSpTpotSamplePB {
@@ -431,6 +441,7 @@ message FrontendSpTpotSamplePB {
 message ErrorDetailsPB {
     int64 error_code = 1;
     string error_message = 2;
+    FileCaptureReceiptPB file_capture_receipt = 3;
 }
 
 enum ErrorCodePB {
@@ -515,6 +526,7 @@ enum ErrorCodePB {
 message RpcErrorPB {
     ErrorCodePB error_code = 1;
     string error_message = 2;
+    FileCaptureReceiptPB file_capture_receipt = 3;
 }
 
 message EmptyPB {}

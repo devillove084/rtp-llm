@@ -320,7 +320,8 @@ grpc::Status LocalRpcServer::serializeErrorMsg(const string& request_key, ErrorI
 }
 
 grpc::Status
-LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& request_info, ErrorInfo error_info) {
+LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& request_info, ErrorInfo error_info,
+                                const FileCaptureReceiptPB* receipt) {
     const auto error_msg   = error_info.ToString();
     auto       log_message = error_msg;
     const auto role        = maga_init_params_.pd_sep_config.role_type;
@@ -340,6 +341,7 @@ LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& 
     ErrorDetailsPB error_details;
     error_details.set_error_code(static_cast<int>(error_info.code()));
     error_details.set_error_message(error_msg);
+    if (receipt && !receipt->status().empty()) { *error_details.mutable_file_capture_receipt() = *receipt; }
     std::string error_details_serialized;
     if (error_details.SerializeToString(&error_details_serialized)) {
         return grpc::Status(grpc_error_code, error_msg, error_details_serialized);
@@ -350,7 +352,7 @@ LocalRpcServer::serializeErrorMsg(const string& request_key, const RequestInfo& 
 }
 
 ErrorInfo LocalRpcServer::pollFilePublication(grpc::ServerContext* context, const GenerateStreamPtr& stream,
-                                              int64_t wait_ms, int64_t admission_deadline_ms) const {
+                                              int64_t wait_ms, int64_t admission_deadline_ms, FileCaptureReceiptPB& proof) const {
     const auto* receipt = stream->fileCapturePublication();
     const auto remaining = [&]() {
         auto ms = std::min(stream->deadlineMs(), admission_deadline_ms) - currentTimeMs();
@@ -376,7 +378,18 @@ ErrorInfo LocalRpcServer::pollFilePublication(grpc::ServerContext* context, cons
         return {ErrorCode::OUTPUT_QUEUE_NO_UPDATE, ""};
     }
     try {
-        return fileCaptureStatus(receipt->get());
+        const auto& result = receipt->get();
+        if (!result.key_namespace.empty() && result.request_id == stream->generateInput()->request_id) {
+            proof.set_namespace_(result.key_namespace);
+            proof.set_request_id(result.request_id);
+            proof.set_file_sha256(result.file_sha256);
+            proof.set_status(result.code == FileCaptureResult::PUBLISHED ? "confirmed" :
+                             result.code == FileCaptureResult::UNKNOWN || result.code == FileCaptureResult::OWNER_FAILED ? "unknown" :
+                             result.code == FileCaptureResult::NOT_ATTEMPTED ? "not_attempted" : "failed");
+        } else if (result.code == FileCaptureResult::PUBLISHED) {
+            return fileCaptureStatus(FileCaptureResult::UNKNOWN);
+        }
+        return fileCaptureStatus(result);
     } catch (const std::future_error&) {
         return fileCaptureStatus(FileCaptureResult::OWNER_FAILED);
     }
@@ -401,9 +414,10 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*              
     const auto& config                = *stream->generateConfig();
     BatchStreamOutputCollector complete_output(config.aux_info ? config.logits_index : std::nullopt);
     bool need_publication = stream->fileCapturePublication() != nullptr;
+    FileCaptureReceiptPB proof;
     const auto await_publication = [&]() -> grpc::Status {
         for (;;) {
-            auto status = pollFilePublication(context, stream, kFileReceiptCancelPollMs, admission_deadline_ms);
+            auto status = pollFilePublication(context, stream, kFileReceiptCancelPollMs, admission_deadline_ms, proof);
             if (check_remote) {
                 auto remote = check_remote();
                 if (remote.error.hasError()) {
@@ -412,7 +426,7 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*              
             }
             if (status.code() != ErrorCode::OUTPUT_QUEUE_NO_UPDATE) {
                 need_publication = false;
-                return status.ok() ? grpc::Status::OK : serializeErrorMsg(request_key, stream->generateInput()->request_info, status);
+                return status.ok() ? grpc::Status::OK : serializeErrorMsg(request_key, stream->generateInput()->request_info, status, &proof);
             }
         }
     };
@@ -441,7 +455,11 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*              
                                                        "non-streaming PD request finished without terminal output"));
                 }
                 if (need_publication) {
-                    return await_publication();
+                    auto status = await_publication();
+                    if (!status.ok()) { return status; }
+                    return serializeErrorMsg(request_key, stream->generateInput()->request_info,
+                                             {ErrorCode::EXECUTION_EXCEPTION, "strict file capture finished without business output"},
+                                             &proof);
                 }
                 break;
             }
@@ -495,6 +513,7 @@ grpc::Status LocalRpcServer::pollStreamOutput(grpc::ServerContext*              
             if (!status.ok()) {
                 return status;
             }
+            *outputs_pb.mutable_file_capture_receipt() = std::move(proof);
         }
         if (!writer->Write(outputs_pb)) {
             stream->reportError(ErrorCode::CANCELLED, "write outputs pb failed");
@@ -1011,8 +1030,16 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         // mixed-length batches.
         std::vector<int> pending_publications;
         const auto poll_publication = [&](int i, int64_t wait_ms = 0) {
-            return pollFilePublication(context, streams[i], wait_ms,
-                                       cancel_handles[i] ? cancel_handles[i]->deadline_ms : INT64_MAX);
+            FileCaptureReceiptPB proof;
+            auto status = pollFilePublication(context, streams[i], wait_ms,
+                                              cancel_handles[i] ? cancel_handles[i]->deadline_ms : INT64_MAX, proof);
+            if (!proof.status().empty()) {
+                auto* result = response->mutable_results(i);
+                auto* target = status.ok() ? result->mutable_final_output()->mutable_file_capture_receipt() :
+                                             result->mutable_error_info()->mutable_file_capture_receipt();
+                *target = std::move(proof);
+            }
+            return status;
         };
         const auto finish_item = [&](int i, const ErrorInfo& err) {
             const char* error_type = err.ok() ? nullptr : (err.code() == ErrorCode::CANCELLED ? "Cancelled" : "BusinessError");

@@ -828,6 +828,61 @@ class HiddenStateCaptureTest(unittest.TestCase):
         self.assertIs(raised.exception, pack_error)
         self.assertIsNone(capture._capture_error)
 
+    def test_wrapped_fatal_errors_escape_capture(self) -> None:
+        hidden = torch.ones(1, 2)
+        for edge in ("__cause__", "__context__", "additional_errors"):
+            with self.subTest(edge=edge):
+                outer = RuntimeError("capture hook failed")
+                inner = ValueError("worker failed")
+                outer.__cause__ = inner
+                inner.__cause__ = outer
+                fatal = torch.distributed.DistError("peer disconnected")
+                setattr(inner, edge, (outer, fatal) if edge == "additional_errors" else fatal)
+                self.assertTrue(is_fatal_capture_error(outer))
+                plan = CaptureContext.configured([0], lambda h, r: h, lambda h, r: h)
+                for stage in ("layer", "pack"):
+                    with self.subTest(stage=stage):
+                        capture = plan.for_forward(True)
+                        target, attr = (capture, "_canonical_layer") if stage == "layer" else (torch, "cat")
+                        with patch.object(target, attr, side_effect=outer), self.assertRaises(RuntimeError) as caught:
+                            capture.capture_layer(0, hidden)
+                            capture.finalize(hidden)
+                        self.assertIs(caught.exception, outer)
+                        self.assertIsNone(capture._capture_error)
+
+    def test_capture_private_allocation_requires_an_isolated_error(self) -> None:
+        hidden = torch.ones(1, 2)
+        for error in (MemoryError("host allocation"), torch.OutOfMemoryError("out of memory")):
+            with self.subTest(error=type(error).__name__):
+                self.assertTrue(is_fatal_capture_error(error))
+                plan = CaptureContext.configured([0], Mock(side_effect=error), lambda h, r: h)
+                capture = plan.for_forward(True)
+                capture.capture_layer(0, hidden)
+                self.assertEqual(capture.finalize(hidden).capture_error, f"{type(error).__name__}: {error}")
+                wrapped = RuntimeError("capture hook failed")
+                wrapped.__cause__ = error
+                plan = CaptureContext.configured([0], Mock(side_effect=wrapped), lambda h, r: h)
+                with self.assertRaises(RuntimeError) as caught:
+                    plan.for_forward(True).capture_layer(0, hidden)
+                self.assertIs(caught.exception, wrapped)
+
+                error.additional_errors = (ValueError("secondary failure"),)
+                plan = CaptureContext.configured([0], Mock(side_effect=error), lambda h, r: h)
+                with self.assertRaises(type(error)) as caught:
+                    plan.for_forward(True).capture_layer(0, hidden)
+                self.assertIs(caught.exception, error)
+
+    def test_recoverable_cycle_keeps_outer_message(self) -> None:
+        outer = RuntimeError("capture shape mismatch")
+        inner = ValueError("worker shape mismatch")
+        outer.__cause__ = inner
+        inner.additional_errors = (outer,)
+        self.assertFalse(is_fatal_capture_error(outer))
+        hidden = torch.ones(1, 2)
+        capture = CaptureContext.configured([0], Mock(side_effect=outer), lambda h, r: h).for_forward(True)
+        capture.capture_layer(0, hidden)
+        self.assertEqual(capture.finalize(hidden).capture_error, "RuntimeError: capture shape mismatch")
+
     def test_capture_fatal_classifier_recognizes_types_and_messages(self) -> None:
         errors = [
             MemoryError("host allocation failed"),

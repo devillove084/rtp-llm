@@ -1619,8 +1619,8 @@ TEST(LocalRpcServerTest, PollKeepsTerminalLogitsWhenSelectionCannotMatch) {
 }
 
 TEST(LocalRpcServerTest, StrictFilePublicationGatesTerminalWriteAndObservesCancellationAndDeadline) {
-    enum Outcome { SUCCESS, ENOSPC_ERROR, CANCELED, EXPIRED, ABANDONED };
-    for (auto outcome : {SUCCESS, ENOSPC_ERROR, CANCELED, EXPIRED, ABANDONED}) {
+    enum Outcome { SUCCESS, UNKNOWN_PUBLICATION, ENOSPC_ERROR, CANCELED, EXPIRED, ABANDONED };
+    for (auto outcome : {SUCCESS, UNKNOWN_PUBLICATION, ENOSPC_ERROR, CANCELED, EXPIRED, ABANDONED}) {
         SCOPED_TRACE(outcome);
         TestLocalRpcServer server;
         RecordingWriter writer;
@@ -1645,13 +1645,28 @@ TEST(LocalRpcServerTest, StrictFilePublicationGatesTerminalWriteAndObservesCance
         if (outcome != EXPIRED) {
             EXPECT_EQ(rpc.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
         }
-        if (outcome == SUCCESS) { completion.set_value(FileCaptureResult::PUBLISHED); }
+        if (outcome == SUCCESS || outcome == UNKNOWN_PUBLICATION) {
+            FileCaptureResult result = outcome == SUCCESS ? FileCaptureResult::PUBLISHED : FileCaptureResult::UNKNOWN;
+            result.request_id = stream->generateInput()->request_id;
+            result.key_namespace = "RpcTest";
+            result.file_sha256 = std::string(64, 'a');
+            completion.set_value(std::move(result));
+        }
         if (outcome == ENOSPC_ERROR) { completion.set_value(FileCaptureResult::FAILED); }
         if (outcome == CANCELED) { server.cancelled = true; }
         if (outcome == ABANDONED) { completion = std::promise<FileCaptureResult>(); }  // Abandoned by a fatal publisher.
         const auto status = rpc.get();
         EXPECT_EQ(status.ok(), outcome == SUCCESS);
         EXPECT_EQ(writer.outputs_.size(), outcome == SUCCESS ? 1u : 0u);
+        if (outcome == SUCCESS || outcome == UNKNOWN_PUBLICATION) {
+            ErrorDetailsPB error;
+            ASSERT_TRUE(error.ParseFromString(status.error_details()));
+            const auto& receipt = outcome == SUCCESS ? writer.outputs_.at(0).file_capture_receipt() : error.file_capture_receipt();
+            EXPECT_EQ(receipt.namespace_(), "RpcTest");
+            EXPECT_EQ(receipt.request_id(), stream->generateInput()->request_id);
+            EXPECT_EQ(receipt.status(), outcome == SUCCESS ? "confirmed" : "unknown");
+            EXPECT_EQ(receipt.file_sha256(), std::string(64, 'a'));
+        }
         if (outcome == ENOSPC_ERROR) {
             ErrorDetailsPB details;
             ASSERT_TRUE(details.ParseFromString(status.error_details()));
@@ -1662,6 +1677,48 @@ TEST(LocalRpcServerTest, StrictFilePublicationGatesTerminalWriteAndObservesCance
         if (outcome == CANCELED) { EXPECT_EQ(status.error_code(), grpc::StatusCode::CANCELLED); }
         if (outcome == EXPIRED) { EXPECT_EQ(status.error_code(), grpc::StatusCode::DEADLINE_EXCEEDED); }
         if (outcome == ABANDONED) { EXPECT_THAT(status.error_message(), HasSubstr("publisher failed")); }
+    }
+}
+
+TEST(LocalRpcServerTest, StrictFileFinishedWithoutBusinessOutputReturnsProofOnError) {
+    for (bool metric_first : {false, true}) {
+        SCOPED_TRACE(metric_first);
+        TestLocalRpcServer server;
+        RecordingWriter writer;
+        auto stream = createNormalStream();
+        stream->generateConfig()->max_new_tokens = 0;
+        stream->generateConfig()->capture_hidden_states = true;
+        std::promise<FileCaptureResult> completion;
+        stream->setHiddenStateCaptureReservation(std::make_shared<HiddenStateCaptureReservation>(
+            [] {}, completion.get_future().share()));
+        FileCaptureResult result = FileCaptureResult::PUBLISHED;
+        result.key_namespace = "RpcTest";
+        result.request_id = stream->generateInput()->request_id;
+        result.file_sha256 = std::string(64, 'b');
+        completion.set_value(result);
+        if (metric_first) {
+            GenerateOutputs metric;
+            metric.frontend_metric_only = true;
+            stream->enqueueGenerateOutput(std::move(metric));
+        }
+        stream->generate_status_->status.store(StreamState::FINISHED);
+        GenerateStreamPtr base = stream;
+        const auto status = server.poll(&writer, base);
+        ASSERT_FALSE(status.ok());
+        ErrorDetailsPB details;
+        ASSERT_TRUE(details.ParseFromString(status.error_details()));
+        EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::EXECUTION_EXCEPTION));
+        EXPECT_EQ(details.error_message(), "strict file capture finished without business output");
+        const auto& proof = details.file_capture_receipt();
+        EXPECT_EQ(proof.status(), "confirmed");
+        EXPECT_EQ(proof.namespace_(), result.key_namespace);
+        EXPECT_EQ(proof.request_id(), result.request_id);
+        EXPECT_EQ(proof.file_sha256(), result.file_sha256);
+        ASSERT_EQ(writer.outputs_.size(), metric_first ? 1u : 0u);
+        if (metric_first) {
+            EXPECT_TRUE(writer.outputs_[0].frontend_metric_only());
+            EXPECT_FALSE(writer.outputs_[0].has_file_capture_receipt());
+        }
     }
 }
 
@@ -1757,31 +1814,34 @@ Path(root, 'rtp_Privacy_42.capture').touch()
                                     torch::tensor({1, 1}, torch::kInt32), torch::tensor({41, 42}, torch::kInt64),
                                     2, "RPC disclosure test", backpressure));
     TestLocalRpcServer server;
-    auto make_terminal = [](const HiddenStateCaptureReservationPtr& ticket) {
+    auto make_terminal = [](int64_t request_id, const HiddenStateCaptureReservationPtr& ticket) {
         auto stream = createMockStream();
         stream->generateConfig()->capture_hidden_states = true;
         stream->generateConfig()->max_new_tokens = 0;
         stream->generateInput()->request_deadline_ms = currentTimeMs() + 5000;
+        stream->generateInput()->request_id = request_id;
         stream->setHiddenStateCaptureReservation(ticket);
         EXPECT_CALL(*stream, nextOutput(_)).WillOnce(Return(wakeResult(WakeReason::FINISHED)));
         return stream;
     };
-    GenerateStreamPtr single = make_terminal(failed.value());
+    GenerateStreamPtr single = make_terminal(42, failed.value());
     RecordingWriter writer;
     const auto status = server.poll(&writer, single);
     ASSERT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     ErrorDetailsPB details;
     ASSERT_TRUE(details.ParseFromString(status.error_details()));
     EXPECT_EQ(details.error_code(), static_cast<int>(ErrorCode::EXECUTION_EXCEPTION));
-    EXPECT_EQ(details.error_message(), "file capture publication failed");
+    EXPECT_EQ(details.error_message(), "file capture publication unknown");
     EXPECT_EQ(status.error_message(), details.error_message());
+    EXPECT_EQ(details.file_capture_receipt().request_id(), 42);
+    EXPECT_EQ(details.file_capture_receipt().status(), "unknown");
     EXPECT_TRUE(writer.outputs_.empty());
     EXPECT_THAT(publisher.diagnostic(), HasSubstr("rtp_Privacy_41"));
     EXPECT_THAT(publisher.diagnostic(), HasSubstr("rtp_Privacy_42"));
     EXPECT_THAT(publisher.diagnostic(), HasSubstr("hidden_state_file_store.py"));
 
     auto engine = std::make_shared<BatchTraceEngine>();
-    engine->streams = {make_terminal(prefix.value()), make_terminal(failed.value())};
+    engine->streams = {make_terminal(41, prefix.value()), make_terminal(42, failed.value())};
     server.setEngineForTest(engine);
     BatchGenerateInputPB request;
     for (int id : {41, 42}) {
@@ -1799,9 +1859,14 @@ Path(root, 'rtp_Privacy_42.capture').touch()
     EXPECT_FALSE(response.results(0).has_error_info());
     EXPECT_FALSE(response.results(1).has_final_output());
     EXPECT_EQ(response.results(1).error_info().error_code(), ErrorCodePB::EXECUTION_EXCEPTION);
-    EXPECT_EQ(response.results(1).error_info().error_message(), "file capture publication failed");
+    EXPECT_EQ(response.results(1).error_info().error_message(), "file capture publication unknown");
     py::gil_scoped_acquire gil;
-    EXPECT_GT(py::eval("Path(root, 'rtp_Privacy_41.capture').stat().st_size", locals).cast<int64_t>(), 0);
+    const auto& receipt = response.results(0).final_output().file_capture_receipt();
+    EXPECT_EQ(receipt.request_id(), 41);
+    EXPECT_EQ(receipt.namespace_(), "Privacy");
+    EXPECT_EQ(receipt.status(), "confirmed");
+    EXPECT_EQ(receipt.file_sha256(), py::eval("__import__('hashlib').sha256(Path(root, 'rtp_Privacy_41.capture').read_bytes()).hexdigest()", locals).cast<std::string>());
+    EXPECT_EQ(response.results(1).error_info().file_capture_receipt().SerializeAsString(), details.file_capture_receipt().SerializeAsString());
     EXPECT_EQ(py::eval("Path(root, 'rtp_Privacy_42.capture').stat().st_size", locals).cast<int64_t>(), 0);
 }
 

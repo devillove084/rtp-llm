@@ -15,9 +15,11 @@ power-loss durability. A killed writer can leave an unlisted .pending-* file.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -115,13 +117,25 @@ class CaptureBatchError(RuntimeError):
     remaining original exceptions in request order, not formatted diagnostics.
     """
 
-    def __init__(self, batch_id, keys, count, cause, additional_errors=()):
+    def __init__(self, batch_id, keys, count, cause, receipts, additional_errors=()):
         self.additional_errors = tuple(additional_errors)
         self.committed_keys = tuple(keys[:count])
-        self.uncommitted_keys = tuple(keys[count:])
+        self.uncommitted_keys = tuple(r['key'] for r in receipts if r['status'] in ('failed', 'not_attempted'))
         self.failed_key = keys[count]
         super().__init__(f"batch {batch_id}: committed {count}/{len(keys)}, "
-                         f"first uncommitted key {self.failed_key}: {cause}")
+                         f"first unconfirmed key {self.failed_key}: {cause}")
+
+
+class _HashingWriter:
+    """Hash the encoded bytes, including header and compression trailer, before link."""
+    def __init__(self, out):
+        self.out = out
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        _write_all(self.out, memoryview(data))
+        self.digest.update(data)
+        return len(data)
 
 
 def _discard(directory, temp):
@@ -174,7 +188,8 @@ class FileCaptureStore(_CaptureRoot):
         try:
             with os.fdopen(fd, "wb") as out:
                 prefix = wire.HEADER.pack(magic or (_MAGIC if codec == "none" else _ZSTD_MAGIC), len(marker)) + marker
-                _write_all(out, prefix)
+                sink = _HashingWriter(out)
+                sink.write(prefix)
                 if codec == "zstd":
                     import zstandard
 
@@ -187,9 +202,9 @@ class FileCaptureStore(_CaptureRoot):
                             write_checksum=True, write_content_size=True,
                         )
                     compressor = zstandard.ZstdCompressor(compression_params=params)
-                    stream = compressor.stream_writer(out, size=logical, closefd=False, write_return_read=True)
+                    stream = compressor.stream_writer(sink, size=logical, closefd=False, write_return_read=True)
                 else:
-                    stream = nullcontext(out)
+                    stream = nullcontext(sink)
                 with span("file.encode_write", keys, codec=codec, logical_bytes=logical):
                     with stream as payload:
                         for field, tensor in tensors.items():
@@ -199,29 +214,54 @@ class FileCaptureStore(_CaptureRoot):
                 with span("file.fsync", keys, codec=codec, file_bytes=expected):
                     out.flush()
                     os.fsync(out.fileno())
-                if os.fstat(out.fileno()).st_size != expected:
+                staged = os.fstat(out.fileno())
+                if staged.st_size != expected:
                     raise OSError("capture file size mismatch after fsync")
-            return temp, expected
+            return temp, staged, sink.digest.hexdigest()
         except BaseException:
             _discard(directory, temp)
             raise
 
-    def _commit(self, directory, key, prepared, logical):
-        temp, size = prepared
+    def _commit(self, directory, key, prepared, logical, receipt):
+        temp, staged, digest = prepared
         try:
+            receipt.update(status='unknown', file_sha256=digest)
             os.link(temp, key + _SUFFIX, src_dir_fd=directory, dst_dir_fd=directory)
+        except OSError:
+            # A lost link reply is neither a failure nor proof of ownership. Keep
+            # this attempt's private name alive while checking the exact final key.
+            if not self._linked(directory, key, staged, digest):
+                raise
         finally:
             _discard(directory, temp)
+        receipt["status"] = "confirmed"
         try:
-            mark("file.committed", [key], codec=self.compression, file_bytes=size, logical_bytes=logical)
+            mark("file.committed", [key], codec=self.compression, file_bytes=staged.st_size, logical_bytes=logical)
         except Exception:
             # The link already succeeded. A trace failure cannot turn this key
             # into the first uncommitted key in a partial batch receipt.
             logging.getLogger(__name__).warning("Could not trace committed capture %s", key, exc_info=True)
 
+    @staticmethod
+    def _linked(directory, key, staged, digest):
+        try:
+            fd = os.open(_filename(key), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as src:
+                final = os.fstat(fd)
+                if not (stat.S_ISREG(final.st_mode) and staged.st_ino and final.st_size == staged.st_size
+                        and os.path.samestat(staged, final)):
+                    return False
+                check = hashlib.sha256()
+                for block in iter(lambda: src.read(1 << 20), b''):
+                    check.update(block)
+                return check.hexdigest() == digest and os.path.samestat(
+                    final, os.stat(_filename(key), dir_fd=directory, follow_symlinks=False))
+        except OSError:
+            return False
+
     def put_batch(self, batch_id, request_ids, hidden_states, input_ids,
                   last_hidden_states, *, capture_metadata, hidden_states_scale=None):
-        """Synchronous positional receipts. Multi-request I/O failures report committed_keys."""
+        """Return keyed producer receipts; a partial failure exposes per-key file_receipts."""
         keys = _batch_keys(request_ids)
         fields = dict(hidden_states=hidden_states, input_ids=input_ids, last_hidden_states=last_hidden_states)
         if hidden_states_scale is not None:
@@ -237,7 +277,7 @@ class FileCaptureStore(_CaptureRoot):
             receipts.append(receipt)
             sizes.append(sum(v[i].nbytes for v in fields.values()))
 
-        self._publish(batch_id, keys, fields, markers, sizes, self._prepare)
+        self._publish(batch_id, keys, fields, markers, sizes, self._prepare, receipts)
         return receipts
 
     def put_mixed_batch(self, batch_id, request_ids, packed, input_ids, lengths, *, aux_layers):
@@ -306,15 +346,30 @@ class FileCaptureStore(_CaptureRoot):
             tensors = wire.encode_mixed_fields(source, ids, aux_layers=plan)
             return self._prepare(directory, key, marker, tensors, logical, wire.MAGIC)
 
-        self._publish(batch_id, keys, fields, markers, sizes, prepare, reservations)
+        self._publish(batch_id, keys, fields, markers, sizes, prepare, receipts, reservations)
         return receipts
 
-    def _publish(self, batch_id, keys, fields, markers, sizes, prepare, reservations=None):
+    @contextmanager
+    def _publication_directory(self, evidence):
+        # Keep the ledger outside the directory lifetime: open/mount checks
+        # precede every link, and a close error cannot undo an existing link.
+        try:
+            with self._put_lock, self._directory() as directory:
+                yield directory
+        except BaseException as cause:
+            cause.file_receipts = tuple(evidence)
+            raise
+
+    def _publish(self, batch_id, keys, fields, markers, sizes, prepare, receipts, reservations=None):
+        evidence = []
+        for key in keys:
+            _, namespace, request_id = key.split('_')
+            evidence.append(dict(key=key, namespace=namespace, request_id=int(request_id), status='not_attempted'))
         if reservations is None:
             reservations = sizes
         # C++ has one publisher worker. Keep the same staging bound if other
         # Python callers share this store instead of multiplying pools/budgets.
-        with self._put_lock, self._directory() as directory:
+        with self._publication_directory(evidence) as directory:
             committed = 0
             pending = deque()
             reserved = 0
@@ -327,7 +382,7 @@ class FileCaptureStore(_CaptureRoot):
                 pending.popleft()
                 if error is not None:
                     raise error
-                self._commit(directory, keys[committed], future.result(), sizes[committed])
+                self._commit(directory, keys[committed], future.result(), sizes[committed], evidence[committed])
                 reserved -= reservations[committed]
                 committed += 1
 
@@ -346,7 +401,7 @@ class FileCaptureStore(_CaptureRoot):
                                 pending.append(pool.submit(prepare, directory, key, markers[i], cpu, sizes[i]))
                                 reserved += reservations[i]
                             else:
-                                self._commit(directory, key, prepare(directory, key, markers[i], cpu, sizes[i]), sizes[i])
+                                self._commit(directory, key, prepare(directory, key, markers[i], cpu, sizes[i]), sizes[i], evidence[i])
                                 committed += 1
                             del cpu
                         except BaseException as exc:
@@ -372,9 +427,15 @@ class FileCaptureStore(_CaptureRoot):
                         others.append(error)
                 if admission_error is not None:
                     others.append(admission_error)
-                if len(keys) == 1 or committed == len(keys):
+                if committed == len(keys):
                     raise
-                raise CaptureBatchError(batch_id, keys, committed, cause, others) from cause
+                if evidence[committed]['status'] == 'not_attempted':
+                    evidence[committed]['status'] = 'failed'  # Preparation failed before link.
+                if len(keys) == 1:
+                    raise
+                raise CaptureBatchError(batch_id, keys, committed, cause, evidence, others) from cause
+            for receipt, item in zip(receipts, evidence):
+                receipt.update(item)
 
 
 class FileCaptureReader(_CaptureRoot):

@@ -131,10 +131,11 @@ protected:
 
     grpc::Status serializeErrorMsg(const std::string& request_key, ErrorInfo error_info);
     grpc::Status
-    serializeErrorMsg(const std::string& request_key, const RequestInfo& request_info, ErrorInfo error_info);
+    serializeErrorMsg(const std::string& request_key, const RequestInfo& request_info, ErrorInfo error_info,
+                      const FileCaptureReceiptPB* receipt = nullptr);
     // Only called for an admitted strict file reservation. A zero wait is a batch readiness probe.
     ErrorInfo pollFilePublication(grpc::ServerContext* context, const GenerateStreamPtr& stream, int64_t wait_ms,
-                                  int64_t admission_deadline_ms = INT64_MAX) const;
+                                  int64_t admission_deadline_ms, FileCaptureReceiptPB& proof) const;
     grpc::Status pollStreamOutput(grpc::ServerContext*                         context,
                                   const std::string&                           request_key,
                                   WriterInterface*                             writer,
