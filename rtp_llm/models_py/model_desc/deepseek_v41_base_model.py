@@ -394,6 +394,17 @@ class DeepSeekV4Model(GptModelBase):
         self.v4: Optional[V4Transformer] = None
         self._materialized = False
         self._ckpt_path: str = model_config.ckpt_path
+        if self._captures_aux_hidden:
+            self._init_capture_context(
+                self._capture_canonical_layer, self._capture_canonical_final
+            )
+
+    def _capture_canonical_layer(self, hidden_states, residual):
+        return hidden_states.mean(dim=-2)
+
+    def _capture_canonical_final(self, hidden_states, residual):
+        # forward_layers already applied the delayed HC head and RMSNorm.
+        return hidden_states
 
     def initialize(self, init_resource: PyModelInitResources) -> bool:
         try:
@@ -1212,6 +1223,7 @@ class DeepSeekV4Model(GptModelBase):
                 self.parallelism_config,
                 inputs,
                 prepare_hidden_fn=prep_prefill,
+                capture_context=self.capture_context(inputs.capture_hidden_states),
             )
         else:
             return forward_decode(
@@ -1232,6 +1244,7 @@ class DeepSeekV4Model(GptModelBase):
         ):
             # First-class outputs survive CUDA graph replay; Python mutable
             # state alone cannot represent the target's current auxiliary rows.
-            aux = self.get_mtp_target_hidden_states(int(inputs.input_ids.numel()))
-            return PyModelOutputs(result.hidden_states, aux)
+            result.mtp_target_hidden_states = self.get_mtp_target_hidden_states(
+                int(inputs.input_ids.numel())
+            )
         return result

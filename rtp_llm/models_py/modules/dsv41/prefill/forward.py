@@ -96,6 +96,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -133,6 +134,8 @@ from rtp_llm.ops.compute_ops import (
 )
 
 if TYPE_CHECKING:
+    from rtp_llm.models_py.model_desc.hidden_state_capture import CaptureContext
+
     # Kept behind TYPE_CHECKING to avoid an import cycle — ``transformer``
     # doesn't depend on ``prefill`` today but this guard makes that
     # non-load-bearing (module loads fine even if the cycle reappears).
@@ -322,7 +325,8 @@ def forward_layers(
     attn_inputs: Optional[PyAttentionInputs] = None,
     prepare_hidden_fn: Optional[Any] = None,
     allow_ced: bool = False,
-) -> torch.Tensor:
+    capture_context: Optional[CaptureContext] = None,
+) -> PyModelOutputs:
     """Flat per-layer loop — vLLM-aligned layout.
 
     Shapes:
@@ -563,7 +567,8 @@ def forward_layers(
                     tuple(kv_cache.group_tags),
                     host_tables,
                 )
-        if allow_ced and _env_flag("DSV41_CED"):
+        capturing_hidden = capture_context is not None and capture_context.enabled
+        if allow_ced and not capturing_hidden and _env_flag("DSV41_CED"):
             if shared_prefill is not None:
                 ced_tail = CEDPlan.create(
                     v4,
@@ -585,6 +590,14 @@ def forward_layers(
                 if prefill_fast_layer_calls is not None
                 else v4.layers
             )
+            if capturing_hidden:
+                # Bind request-local hooks without changing the cached fast callables.
+                layer_calls = tuple(
+                    partial(call, capture_context=capture_context)
+                    if capture_context.wants_layer(i)
+                    else call
+                    for i, call in enumerate(layer_calls)
+                )
             for layer_idx, layer_call in enumerate(layer_calls):
                 if layer_idx == 21 and ced_tail is not None:
                     with _profiler.record_function_range("dsv41.ced.compact"):
@@ -699,7 +712,9 @@ def forward_layers(
     if ced_tail is not None:
         with _profiler.record_function_range("dsv41.ced.restore"):
             h = ced_tail.restore_rows(h)
-    return h  # [T, dim]
+    if capturing_hidden:
+        return capture_context.finalize(h)
+    return PyModelOutputs(h)
 
 
 def forward_prefill(
@@ -708,6 +723,7 @@ def forward_prefill(
     parallelism_config: Optional[ParallelismConfig],
     inputs: PyModelInputs,
     prepare_hidden_fn: Optional[Any] = None,
+    capture_context: Optional[CaptureContext] = None,
 ) -> PyModelOutputs:
     """Prefill dispatcher — single :func:`forward_layers` call on the full
     flat ``[T_total]`` batch (vLLM-aligned).
@@ -790,7 +806,7 @@ def forward_prefill(
 
     block_tables_by_type = build_block_tables_batched(kv_cache, attn)
 
-    hidden = forward_layers(
+    return forward_layers(
         v4,
         kv_cache,
         input_ids,
@@ -800,5 +816,5 @@ def forward_prefill(
         attn_inputs=attn,
         prepare_hidden_fn=prepare_hidden_fn,
         allow_ced=permits_ced(inputs),
-    )  # [T_total, dim]
-    return PyModelOutputs(hidden)
+        capture_context=capture_context,
+    )

@@ -491,6 +491,7 @@ class Block(nn.Module):
         cu_seqlens: torch.Tensor,
         kv_cache=None,
         block_tables_by_type=None,
+        capture_context=None,
     ) -> torch.Tensor:
         """Validated FP8 prefill fast body.
 
@@ -506,6 +507,9 @@ class Block(nn.Module):
             ffn_hc_post,
         ) = self._prefill_fast_hc_impls()
 
+        # Engram layers are excluded by prefill_fast_callable.
+        if capture_context is not None:
+            capture_context.capture_layer(self.layer_id, x)
         residual = x
         x_pre, post, comb = attn_hc_pre(x)
         if self.attn.can_fuse_prefill_attn_norm_input_quant(
@@ -613,6 +617,7 @@ class Block(nn.Module):
         cu_seqlens: torch.Tensor,  # [B+1] int64
         kv_cache=None,
         block_tables_by_type=None,
+        capture_context=None,
     ) -> torch.Tensor:
         """Flat per-block forward — accepts ``[T, hc, dim]`` hidden and 1D
         ``input_ids`` / ``positions`` / ``cu_seqlens``, matching the vLLM
@@ -629,6 +634,8 @@ class Block(nn.Module):
         """
         # Engram updates all residual streams before the delayed mHC projection.
         x = self._inject_engram(x)
+        if capture_context is not None:
+            capture_context.capture_layer(self.layer_id, x)
         # Attention path
         residual = x
         x_pre, post, comb = self.attn_hc.pre(
